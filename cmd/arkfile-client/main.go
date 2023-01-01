@@ -1,0 +1,1809 @@
+// arkfile-client - unified file vault management CLI with streaming crypto
+// Handles both cryptographic operations and server communication in one tool.
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/84adam/Arkfile/auth"
+	"github.com/84adam/Arkfile/config"
+	"github.com/84adam/Arkfile/crypto"
+	"github.com/84adam/Arkfile/utils"
+	"golang.org/x/term"
+)
+
+// Password entry timeouts and limits
+const (
+	PasswordTimeoutInteractive = 60 * time.Second // TTY prompt timeout
+	PasswordTimeoutPipe        = 10 * time.Second // Piped stdin timeout
+	MaxPasswordAttempts        = 3                // Max strength-check retries
+)
+
+const Usage = `arkfile-client - Unified file vault CLI with streaming encryption
+
+USAGE:
+    arkfile-client [global options] command [command options]
+
+COMMANDS:
+    register          Register a new account
+    setup-totp        Setup Two-Factor Authentication (TOTP)
+    generate-totp     Generate a TOTP code from a base32 secret (for scripting)
+    login             Authenticate with arkfile server
+    upload            Encrypt and upload a file (streaming, per-chunk AES-GCM)
+    download          Download and decrypt a file (streaming, per-chunk AES-GCM)
+    list-files        List files with auto-decrypted filenames
+    delete-file       Permanently delete a file from the server
+    share             Manage file shares (create, list, delete, revoke)
+    share download    Download a shared file (no auth required)
+    export            Export an encrypted file as a .arkbackup bundle
+    decrypt-blob      Decrypt a .arkbackup bundle offline (no network required)
+    contact-info      Manage your contact information (get, set, delete)
+    generate-test-file Generate a test file for upload testing
+    logout            Logout and clear session
+    agent             Manage the agent (start, stop, status)
+    version           Show version information
+
+GLOBAL OPTIONS:
+    --server-url URL    Server URL (default: https://localhost:8443)
+    --tls-insecure      Skip TLS certificate verification (localhost only)
+    --username USER     Username for authentication
+    --timeout SECS      HTTP request timeout in seconds (default: 120, min: 10, max: 600)
+    --verbose, -v       Verbose output
+    --help, -h          Show help
+
+EXAMPLES:
+    arkfile-client register --username alice12345
+    arkfile-client login --username alice12345
+    arkfile-client upload --file document.pdf --username alice12345
+    arkfile-client upload --file document.pdf --username alice12345 --password-type custom
+    arkfile-client upload --file document.pdf --username alice12345 --force
+    arkfile-client download --file-id abc123 --output document.pdf --username alice12345
+    arkfile-client list-files
+    arkfile-client list-files --json
+    arkfile-client list-files --raw
+    arkfile-client share create --file-id abc123
+    arkfile-client share list
+    arkfile-client share download --share-id xyz --output file.pdf
+    arkfile-client generate-test-file --filename test.bin --size 104857600
+    arkfile-client agent start
+    arkfile-client logout
+`
+
+var verbose bool
+
+// ClientConfig holds configuration for the client
+type ClientConfig struct {
+	ServerURL   string `json:"server_url"`
+	Username    string `json:"username"`
+	TLSInsecure bool   `json:"tls_insecure"`
+	TokenFile   string `json:"token_file"`
+	ConfigFile  string `json:"config_file"`
+	TimeoutSecs int    `json:"timeout_secs"`
+}
+
+// AuthSession holds authentication session data
+type AuthSession struct {
+	Username       string    `json:"username"`
+	AccessToken    string    `json:"access_token"`
+	RefreshToken   string    `json:"refresh_token"`
+	TempToken      string    `json:"temp_token,omitempty"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	ServerURL      string    `json:"server_url"`
+	SessionCreated time.Time `json:"session_created"`
+}
+
+// HTTPClient wraps http.Client with additional functionality
+type HTTPClient struct {
+	client  *http.Client
+	baseURL string
+	verbose bool
+}
+
+// Response represents a generic API response
+type Response struct {
+	Success             bool                   `json:"success"`
+	Message             string                 `json:"message"`
+	Data                map[string]interface{} `json:"data"`
+	Error               string                 `json:"error"`
+	TempToken           string                 `json:"temp_token"`
+	SessionKey          string                 `json:"session_key"`
+	RequiresTOTP        bool                   `json:"requires_totp"`
+	Token               string                 `json:"token"`
+	RefreshToken        string                 `json:"refresh_token"`
+	ExpiresAt           time.Time              `json:"expires_at"`
+	SessionID           string                 `json:"session_id"`
+	FileID              string                 `json:"file_id"`
+	StorageID           string                 `json:"storage_id"`
+	EncryptedFileSHA256 string                 `json:"encrypted_file_sha256"`
+}
+
+// ServerFileInfo represents file metadata from server response.
+//
+// OwnerUsername is required to reconstruct the metadata AAD when
+// decrypting `encrypted_filename` and `encrypted_sha256sum`
+// For owner-only endpoints it equals the
+// authenticated user, but the server is the authority on this
+// value so it is taken from the response.
+type ServerFileInfo struct {
+	FileID            string `json:"file_id"`
+	StorageID         string `json:"storage_id"`
+	OwnerUsername     string `json:"owner_username"`
+	PasswordHint      string `json:"password_hint"`
+	PasswordType      string `json:"password_type"`
+	FilenameNonce     string `json:"filename_nonce"`
+	EncryptedFilename string `json:"encrypted_filename"`
+	SHA256Nonce       string `json:"sha256sum_nonce"`
+	EncryptedSHA256   string `json:"encrypted_sha256sum"`
+	EncryptedFEK      string `json:"encrypted_fek"`
+	SizeBytes         int64  `json:"size_bytes"`
+	SizeReadable      string `json:"size_readable"`
+	UploadDate        string `json:"upload_date"`
+	ChunkCount        int64  `json:"chunk_count"`
+	ChunkSizeBytes    int64  `json:"chunk_size_bytes"`
+}
+
+// ServerFileListResponse represents the server's file list response format
+type ServerFileListResponse struct {
+	Files   []ServerFileInfo `json:"files"`
+	Storage interface{}      `json:"storage"`
+}
+
+var globalAgent *Agent
+
+func main() {
+	var (
+		serverURL   = flag.String("server-url", "https://localhost:8443", "Server URL")
+		configFile  = flag.String("config", "", "Configuration file path")
+		tlsInsecure = flag.Bool("tls-insecure", false, "Skip TLS certificate verification (localhost only)")
+		username    = flag.String("username", "", "Username for authentication")
+		timeoutSecs = flag.Int("timeout", 120, "HTTP request timeout in seconds (min: 10, max: 600)")
+		verboseFlag = flag.Bool("verbose", false, "Verbose output")
+		vFlag       = flag.Bool("v", false, "Verbose output (short)")
+		helpFlag    = flag.Bool("help", false, "Show help information")
+		hFlag       = flag.Bool("h", false, "Show help information (short)")
+		versionFlag = flag.Bool("version", false, "Show version information")
+	)
+
+	flag.Parse()
+
+	verbose = *verboseFlag || *vFlag
+
+	if *versionFlag {
+		printVersion()
+		return
+	}
+
+	if *helpFlag || *hFlag || flag.NArg() == 0 {
+		printUsage()
+		return
+	}
+
+	// Clamp timeout to valid range
+	if *timeoutSecs < 10 {
+		*timeoutSecs = 10
+	}
+	if *timeoutSecs > 600 {
+		*timeoutSecs = 600
+	}
+
+	config := &ClientConfig{
+		ServerURL:   *serverURL,
+		Username:    strings.ToLower(strings.TrimSpace(*username)),
+		TLSInsecure: *tlsInsecure,
+		ConfigFile:  *configFile,
+		TokenFile:   getSessionFilePath(),
+		TimeoutSecs: *timeoutSecs,
+	}
+
+	if *configFile != "" {
+		if err := loadConfigFile(config, *configFile); err != nil {
+			logError("Failed to load config file: %v", err)
+			os.Exit(1)
+		}
+	}
+
+	client := newHTTPClient(config.ServerURL, config.TLSInsecure, config.TimeoutSecs, verbose)
+
+	command := flag.Arg(0)
+	args := flag.Args()[1:]
+
+	// Auto-start agent for most commands
+	if command != "agent" && command != "__agent-daemon" && command != "version" && command != "" {
+		if err := ensureAgentRunning(); err != nil {
+			logVerbose("Warning: Failed to start agent: %v", err)
+		}
+	}
+
+	switch command {
+	case "version", "--version":
+		printVersion()
+		os.Exit(0)
+	case "register":
+		if err := handleRegisterCommand(client, config, args); err != nil {
+			logError("Registration failed: %v", err)
+			os.Exit(1)
+		}
+	case "setup-totp":
+		if err := handleSetupTOTPCommand(client, config, args); err != nil {
+			logError("TOTP setup failed: %v", err)
+			os.Exit(1)
+		}
+	case "recover-totp":
+		if err := handleRecoverTOTPCommand(client, config, args); err != nil {
+			logError("TOTP recovery failed: %v", err)
+			os.Exit(1)
+		}
+	case "login":
+		if err := handleLoginCommand(client, config, args); err != nil {
+			logError("Login failed: %v", err)
+			os.Exit(1)
+		}
+	case "upload":
+		if err := handleUploadCommand(client, config, args); err != nil {
+			logError("Upload failed: %v", err)
+			os.Exit(1)
+		}
+	case "download":
+		if err := handleDownloadCommand(client, config, args); err != nil {
+			logError("Download failed: %v", err)
+			os.Exit(1)
+		}
+	case "list-files":
+		if err := handleListFilesCommand(client, config, args); err != nil {
+			logError("List files failed: %v", err)
+			os.Exit(1)
+		}
+	case "delete-file":
+		if err := handleDeleteFileCommand(client, config, args); err != nil {
+			logError("Delete file failed: %v", err)
+			os.Exit(1)
+		}
+	case "share":
+		if err := handleShareCommand(client, config, args); err != nil {
+			logError("Share command failed: %v", err)
+			os.Exit(1)
+		}
+	case "export":
+		if err := handleExportCommand(client, config, args); err != nil {
+			logError("Export failed: %v", err)
+			os.Exit(1)
+		}
+	case "decrypt-blob":
+		if err := handleDecryptBlobCommand(args); err != nil {
+			logError("Decrypt failed: %v", err)
+			os.Exit(1)
+		}
+	case "generate-totp":
+		if err := handleGenerateTOTPCommand(args); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	case "generate-test-file":
+		if err := handleGenerateTestFileCommand(args); err != nil {
+			logError("Generate test file failed: %v", err)
+			os.Exit(1)
+		}
+	case "contact-info":
+		if err := handleContactInfoCommand(client, config, args); err != nil {
+			logError("Contact info failed: %v", err)
+			os.Exit(1)
+		}
+	case "revoke-all":
+		if err := handleRevokeAllCommand(config, args); err != nil {
+			logError("Revoke-all failed: %v", err)
+			os.Exit(1)
+		}
+	case "logout":
+		if err := handleLogoutCommand(config, args); err != nil {
+			logError("Logout failed: %v", err)
+			os.Exit(1)
+		}
+	case "agent":
+		if err := handleAgentCommand(args); err != nil {
+			logError("Agent command failed: %v", err)
+			os.Exit(1)
+		}
+	case "__agent-daemon":
+		// Internal command: run agent in foreground as a daemon process.
+		// Not intended for direct user invocation — used by ensureAgentRunning().
+		agent, err := NewAgent()
+		if err != nil {
+			logError("Agent daemon failed: %v", err)
+			os.Exit(1)
+		}
+		if err := agent.Start(); err != nil {
+			logError("Agent daemon failed: %v", err)
+			os.Exit(1)
+		}
+		// If Start() returned nil because agent was already running,
+		// this process did not start a new listener. Exit immediately
+		// to avoid zombie daemon processes blocking on stopChan forever.
+		if agent.listener == nil {
+			os.Exit(0)
+		}
+		// Block until agent is stopped via socket command (handleStop calls os.Exit directly)
+		<-agent.stopChan
+		os.Exit(0)
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", command)
+		printUsage()
+		os.Exit(1)
+	}
+}
+
+// newHTTPClient creates a new HTTP client with TLS 1.3 and configurable timeout
+func newHTTPClient(baseURL string, tlsInsecure bool, timeoutSecs int, verbose bool) *HTTPClient {
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: tlsInsecure,
+			MinVersion:         tls.VersionTLS13,
+		},
+	}
+
+	return &HTTPClient{
+		client:  &http.Client{Transport: tr, Timeout: time.Duration(timeoutSecs) * time.Second},
+		baseURL: strings.TrimSuffix(baseURL, "/"),
+		verbose: verbose,
+	}
+}
+
+// makeRequest makes an HTTP request with proper error handling
+func (c *HTTPClient) makeRequest(method, endpoint string, payload interface{}, token string, headers ...string) (*Response, error) {
+	url := c.baseURL + endpoint
+
+	var body io.Reader
+	if payload != nil {
+		jsonData, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal request: %w", err)
+		}
+		body = bytes.NewBuffer(jsonData)
+	}
+
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+
+	if c.verbose {
+		logVerbose("Making %s request to %s", method, url)
+	}
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	responseData, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+
+	if c.verbose {
+		logVerbose("Response status: %d", resp.StatusCode)
+		logVerbose("Response body: %s", string(responseData))
+	}
+
+	var apiResp Response
+	if err := json.Unmarshal(responseData, &apiResp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+
+	// Extract fields from Data map if present
+	if apiResp.Data != nil {
+		if val, ok := apiResp.Data["requires_totp"].(bool); ok {
+			apiResp.RequiresTOTP = val
+		}
+		if val, ok := apiResp.Data["temp_token"].(string); ok {
+			apiResp.TempToken = val
+		}
+		if val, ok := apiResp.Data["session_key"].(string); ok {
+			apiResp.SessionKey = val
+		}
+		if val, ok := apiResp.Data["token"].(string); ok {
+			apiResp.Token = val
+		}
+		if val, ok := apiResp.Data["refresh_token"].(string); ok {
+			apiResp.RefreshToken = val
+		}
+		if val, ok := apiResp.Data["session_id"].(string); ok {
+			apiResp.SessionID = val
+		}
+		if val, ok := apiResp.Data["file_id"].(string); ok {
+			apiResp.FileID = val
+		}
+		if val, ok := apiResp.Data["storage_id"].(string); ok {
+			apiResp.StorageID = val
+		}
+		if val, ok := apiResp.Data["encrypted_file_sha256"].(string); ok {
+			apiResp.EncryptedFileSHA256 = val
+		}
+		if val, ok := apiResp.Data["expires_at"].(string); ok {
+			if t, err := time.Parse(time.RFC3339, val); err == nil {
+				apiResp.ExpiresAt = t
+			} else if t, err := time.Parse(time.RFC3339Nano, val); err == nil {
+				apiResp.ExpiresAt = t
+			}
+		}
+	}
+
+	if resp.StatusCode >= 400 {
+		return &apiResp, fmt.Errorf("HTTP %d: %s", resp.StatusCode, apiResp.Error)
+	}
+
+	return &apiResp, nil
+}
+
+// fetchOpaqueServerID retrieves the OPAQUE server identity (idS) from the
+// server's public /api/config/opaque endpoint. All OPAQUE participants must
+// bind the exact same idS into the protocol transcript, so the CLI fetches it
+// from the server rather than hardcoding it.
+func (c *HTTPClient) fetchOpaqueServerID() (string, error) {
+	req, err := http.NewRequest("GET", c.baseURL+"/api/config/opaque", nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to create request: %w", err)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unexpected status %d fetching OPAQUE server identity", resp.StatusCode)
+	}
+
+	var parsed struct {
+		ServerID string `json:"server_id"`
+	}
+	if err := decodeJSONResponse(resp, &parsed); err != nil {
+		return "", fmt.Errorf("failed to parse OPAQUE config: %w", err)
+	}
+	if parsed.ServerID == "" {
+		return "", fmt.Errorf("server returned empty OPAQUE server identity")
+	}
+	return parsed.ServerID, nil
+}
+
+// decodeJSONResponse decodes a raw http.Response body into a target struct
+func decodeJSONResponse(resp *http.Response, target interface{}) error {
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read response body: %w", err)
+	}
+	return json.Unmarshal(data, target)
+}
+
+// requireSession loads and validates the current auth session.
+// Returns a clear error message if not logged in.
+func requireSession(config *ClientConfig) (*AuthSession, error) {
+	session, err := loadAuthSession(config.TokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("not logged in. Please run: arkfile-client login --username <user>")
+	}
+	if time.Now().After(session.ExpiresAt) {
+		return nil, fmt.Errorf("session expired. Please run: arkfile-client login --username <user>")
+	}
+	return session, nil
+}
+
+// requireAccountKey gets the account key from the agent with session binding validation.
+// Returns a clear error if agent is not running, key is not set, or session has expired/mismatched.
+func requireAccountKey() ([]byte, error) {
+	agentClient, err := NewAgentClient()
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to agent: %w", err)
+	}
+
+	// Load current session to get access token for session binding
+	session, err := loadAuthSession(getSessionFilePath())
+	if err != nil {
+		return nil, fmt.Errorf("not logged in. Please run: arkfile-client login --username <user>")
+	}
+
+	accountKey, err := agentClient.GetAccountKey(session.AccessToken)
+	if err != nil {
+		return nil, fmt.Errorf("account key not available: %v\nPlease run: arkfile-client login --username <user>", err)
+	}
+
+	return accountKey, nil
+}
+
+// ============================================================
+// AUTH COMMANDS
+// ============================================================
+
+func handleRegisterCommand(client *HTTPClient, config *ClientConfig, args []string) error {
+	fs := flag.NewFlagSet("register", flag.ExitOnError)
+	usernameFlag := fs.String("username", config.Username, "Username for registration")
+
+	fs.Usage = func() {
+		fmt.Printf("Usage: arkfile-client register --username USER\n\nRegister a new account.\n")
+	}
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *usernameFlag == "" {
+		return fmt.Errorf("username is required")
+	}
+
+	// Validate username before prompting for password
+	if err := utils.ValidateUsername(*usernameFlag); err != nil {
+		return fmt.Errorf("invalid username: %w\n\nUsername requirements: 10-50 characters, allowed: a-z A-Z 0-9 _ - . ,", err)
+	}
+
+	password, err := readPasswordWithStrengthCheck(
+		fmt.Sprintf("Enter password for new user %s: ", *usernameFlag),
+		"account",
+	)
+	if err != nil {
+		return fmt.Errorf("failed to read password: %w", err)
+	}
+
+	passwordConfirm, err := readPassword("Confirm password: ")
+	if err != nil {
+		clearBytes(password)
+		return fmt.Errorf("failed to read password confirmation: %w", err)
+	}
+
+	if !bytes.Equal(password, passwordConfirm) {
+		clearBytes(password)
+		clearBytes(passwordConfirm)
+		return fmt.Errorf("passwords do not match")
+	}
+	clearBytes(passwordConfirm)
+
+	logVerbose("Starting OPAQUE registration for user: %s", *usernameFlag)
+
+	clientSecret, registrationRequest, err := auth.ClientCreateRegistrationRequest(password)
+	if err != nil {
+		clearBytes(password)
+		return fmt.Errorf("failed to create registration request: %w", err)
+	}
+	clearBytes(password)
+
+	regResp, err := client.makeRequest("POST", "/api/opaque/register/response", map[string]string{
+		"username":             *usernameFlag,
+		"registration_request": encodeBase64(registrationRequest),
+	}, "")
+	if err != nil {
+		return fmt.Errorf("OPAQUE registration failed: %w", err)
+	}
+
+	registrationResponseB64, ok := regResp.Data["registration_response"].(string)
+	if !ok {
+		return fmt.Errorf("invalid server response: missing registration_response")
+	}
+
+	sessionID, ok := regResp.Data["session_id"].(string)
+	if !ok || sessionID == "" {
+		sessionID = regResp.SessionID
+	}
+	if sessionID == "" {
+		return fmt.Errorf("invalid server response: missing session_id")
+	}
+
+	registrationResponse, err := decodeBase64(registrationResponseB64)
+	if err != nil {
+		return fmt.Errorf("failed to decode registration response: %w", err)
+	}
+
+	serverID, err := client.fetchOpaqueServerID()
+	if err != nil {
+		return fmt.Errorf("failed to fetch OPAQUE server identity: %w", err)
+	}
+
+	registrationRecord, _, err := auth.ClientFinalizeRegistration(clientSecret, registrationResponse, *usernameFlag, serverID)
+	if err != nil {
+		return fmt.Errorf("failed to finalize registration: %w", err)
+	}
+
+	regFinalizeResp, err := client.makeRequest("POST", "/api/opaque/register/finalize", map[string]string{
+		"session_id":          sessionID,
+		"username":            *usernameFlag,
+		"registration_record": encodeBase64(registrationRecord),
+	}, "")
+	if err != nil {
+		return fmt.Errorf("OPAQUE registration finalization failed: %w", err)
+	}
+
+	fmt.Printf("Registration successful for user: %s\n", *usernameFlag)
+
+	if regFinalizeResp.RequiresTOTP && regFinalizeResp.TempToken != "" {
+		session := &AuthSession{
+			Username:       *usernameFlag,
+			TempToken:      regFinalizeResp.TempToken,
+			ServerURL:      config.ServerURL,
+			SessionCreated: time.Now(),
+			ExpiresAt:      time.Now().Add(15 * time.Minute),
+		}
+		if err := saveAuthSession(session, config.TokenFile); err != nil {
+			logError("Warning: Failed to save session for TOTP setup: %v", err)
+		} else {
+			fmt.Printf("\nTOTP setup required. Please run: arkfile-client setup-totp\n")
+		}
+	} else {
+		fmt.Printf("\nPlease login with: arkfile-client login --username %s\n", *usernameFlag)
+	}
+
+	return nil
+}
+
+func handleSetupTOTPCommand(client *HTTPClient, config *ClientConfig, args []string) error {
+	fs := flag.NewFlagSet("setup-totp", flag.ExitOnError)
+	showSecret := fs.Bool("show-secret", false, "Only show the secret (for automation)")
+	verifyCode := fs.String("verify", "", "Verify the setup with a code")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	session, err := loadAuthSession(config.TokenFile)
+	if err != nil {
+		return fmt.Errorf("not logged in (use 'arkfile-client login' or 'register'): %w", err)
+	}
+
+	token := session.TempToken
+	if token == "" {
+		token = session.AccessToken
+	}
+	if token == "" {
+		return fmt.Errorf("no valid session found. Please register or login first")
+	}
+
+	if *verifyCode != "" {
+		return verifyTOTP(client, config, session, token, *verifyCode)
+	}
+
+	setupResp, err := client.makeRequest("POST", "/api/totp/setup", nil, token)
+	if err != nil {
+		return fmt.Errorf("failed to initiate TOTP setup: %w", err)
+	}
+
+	secret, ok := setupResp.Data["secret"].(string)
+	if !ok {
+		return fmt.Errorf("invalid server response: missing secret")
+	}
+
+	if *showSecret {
+		fmt.Printf("TOTP_SECRET:%s\n", secret)
+		return nil
+	}
+
+	fmt.Println("=== Two-Factor Authentication Setup ===")
+	fmt.Println("1. Open your authenticator app")
+	fmt.Println("2. Add a new account manually")
+	fmt.Printf("3. Enter this secret key: %s\n", secret)
+	fmt.Println("=======================================")
+
+	fmt.Print("Enter the 6-digit code from your app: ")
+	reader := bufio.NewReader(os.Stdin)
+	code, err := reader.ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("failed to read code: %w", err)
+	}
+
+	return verifyTOTP(client, config, session, token, strings.TrimSpace(code))
+}
+
+func verifyTOTP(client *HTTPClient, config *ClientConfig, session *AuthSession, token, code string) error {
+	verifyResp, err := client.makeRequest("POST", "/api/totp/verify", map[string]string{"code": code}, token)
+	if err != nil {
+		return fmt.Errorf("failed to verify TOTP code: %w", err)
+	}
+
+	if verifyResp.Token != "" {
+		session.AccessToken = verifyResp.Token
+		session.RefreshToken = verifyResp.RefreshToken
+		session.ExpiresAt = verifyResp.ExpiresAt
+		session.TempToken = ""
+	}
+
+	if err := saveAuthSession(session, config.TokenFile); err != nil {
+		logError("Warning: Failed to save updated session: %v", err)
+	}
+
+	fmt.Println("TOTP Setup Complete!")
+
+	if backupCodes, ok := verifyResp.Data["backup_codes"].([]interface{}); ok {
+		fmt.Println("\n=== BACKUP CODES ===")
+		fmt.Println("SAVE THESE CODES IN A SAFE PLACE!")
+		fmt.Println("--------------------")
+		for _, c := range backupCodes {
+			fmt.Println(c)
+		}
+		fmt.Println("--------------------")
+	}
+
+	return nil
+}
+
+func handleRecoverTOTPCommand(client *HTTPClient, config *ClientConfig, args []string) error {
+	fs := flag.NewFlagSet("recover-totp", flag.ExitOnError)
+	codeFlag := fs.String("code", "", "Alphanumeric 10-char backup code")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	session, err := loadAuthSession(config.TokenFile)
+	if err != nil {
+		return fmt.Errorf("not logged in. Please run OPAQUE auth (register/login) first: %w", err)
+	}
+
+	token := session.TempToken
+	if token == "" {
+		token = session.AccessToken
+	}
+	if token == "" {
+		return fmt.Errorf("no valid session found. Please register or login first")
+	}
+
+	var backupCode string
+	if *codeFlag != "" {
+		backupCode = *codeFlag
+	} else {
+		fmt.Print("Enter your 10-character backup code: ")
+		reader := bufio.NewReader(os.Stdin)
+		input, err := reader.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("failed to read backup code: %w", err)
+		}
+		backupCode = strings.TrimSpace(input)
+	}
+
+	if len(backupCode) != 10 {
+		return fmt.Errorf("backup code must be exactly 10 characters")
+	}
+
+	fmt.Println("Verifying backup code and starting TOTP reset...")
+
+	// Step 1: Recover via API endpoint
+	recoverResp, err := client.makeRequest("POST", "/api/totp/recover-with-backup-code", map[string]string{
+		"backup_code": backupCode,
+	}, token)
+	if err != nil {
+		return fmt.Errorf("backup code recovery failed: %w", err)
+	}
+
+	resetToken := recoverResp.TempToken
+	if resetToken == "" {
+		if t, ok := recoverResp.Data["reset_token"].(string); ok {
+			resetToken = t
+		}
+	}
+	if resetToken == "" {
+		return fmt.Errorf("server didn't return a reset token")
+	}
+
+	// Update temporary token in active session
+	session.TempToken = resetToken
+	_ = saveAuthSession(session, config.TokenFile)
+
+	// Step 2: Trigger reset immediately
+	resetResp, err := client.makeRequest("POST", "/api/totp/reset", map[string]string{}, resetToken)
+	if err != nil {
+		return fmt.Errorf("failed to reset TOTP: %w", err)
+	}
+
+	secret, ok := resetResp.Data["secret"].(string)
+	if !ok {
+		return fmt.Errorf("invalid server reset response: missing secret")
+	}
+
+	fmt.Println("\n=== TOTP Reset Complete! ===")
+	fmt.Println("Two-Factor Authentication has been reset.")
+	fmt.Println("1. Open your authenticator app")
+	fmt.Println("2. Add a new manual account with this secret:")
+	fmt.Printf("   Secret: %s\n", secret)
+	fmt.Println("=============================")
+
+	if backupCodes, ok := resetResp.Data["backup_codes"].([]interface{}); ok {
+		fmt.Println("\n=== FRESH BACKUP CODES ===")
+		fmt.Println("SAVE THESE FRESH CODES IN A SAFE PLACE!")
+		fmt.Println("--------------------")
+		for _, c := range backupCodes {
+			fmt.Println(c)
+		}
+		fmt.Println("--------------------")
+	}
+
+	fmt.Println("\nPlease verify setup with: arkfile-client setup-totp")
+	return nil
+}
+
+func handleLoginCommand(client *HTTPClient, config *ClientConfig, args []string) error {
+	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	usernameFlag := fs.String("username", config.Username, "Username")
+	saveSession := fs.Bool("save-session", true, "Save session for future use")
+	keyTTL := fs.Int("key-ttl", DefaultKeyTTLHours, "Account key TTL in hours (1-4, default 1)")
+	totpCode := fs.String("totp-code", "", "TOTP code for non-interactive login")
+	totpSecret := fs.String("totp-secret", "", "TOTP secret — CLI generates the code internally (for scripted/test use)")
+	nonInteractive := fs.Bool("non-interactive", false, "Don't prompt for input")
+	cacheKey := fs.Bool("cache-key", false, "Cache account key in agent (skips prompt)")
+	noCacheKey := fs.Bool("no-cache-key", false, "Do not cache account key in agent (skips prompt)")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *usernameFlag == "" {
+		return fmt.Errorf("username is required")
+	}
+
+	password, err := readPassword(fmt.Sprintf("Enter password for %s: ", *usernameFlag))
+	if err != nil {
+		return fmt.Errorf("failed to read password: %w", err)
+	}
+
+	logVerbose("Starting OPAQUE authentication for user: %s", *usernameFlag)
+
+	clientSecret, credentialRequest, err := auth.ClientCreateCredentialRequest(password)
+	if err != nil {
+		clearBytes(password)
+		return fmt.Errorf("failed to create credential request: %w", err)
+	}
+	// NOTE: Do NOT zero password here — it is needed after OPAQUE completes
+	// to derive the Argon2id account key for file encryption.
+
+	authResp, err := client.makeRequest("POST", "/api/opaque/login/response", map[string]string{
+		"username":           *usernameFlag,
+		"credential_request": encodeBase64(credentialRequest),
+	}, "")
+	if err != nil {
+		clearBytes(password)
+		return fmt.Errorf("OPAQUE authentication failed: %w", err)
+	}
+
+	credentialResponseB64, ok := authResp.Data["credential_response"].(string)
+	if !ok {
+		clearBytes(password)
+		return fmt.Errorf("invalid server response: missing credential_response")
+	}
+
+	sessionID, ok := authResp.Data["session_id"].(string)
+	if !ok || sessionID == "" {
+		sessionID = authResp.SessionID
+	}
+	if sessionID == "" {
+		clearBytes(password)
+		return fmt.Errorf("invalid server response: missing session_id")
+	}
+
+	credentialResponse, err := decodeBase64(credentialResponseB64)
+	if err != nil {
+		clearBytes(password)
+		return fmt.Errorf("failed to decode credential response: %w", err)
+	}
+
+	serverID, err := client.fetchOpaqueServerID()
+	if err != nil {
+		clearBytes(password)
+		return fmt.Errorf("failed to fetch OPAQUE server identity: %w", err)
+	}
+
+	// sk is the OPAQUE session key -- used only to prove authentication to the server.
+	// It has no role in file encryption and is discarded after login finalize.
+	sk, authU, _, err := auth.ClientRecoverCredentials(clientSecret, credentialResponse, *usernameFlag, serverID)
+	if err != nil {
+		clearBytes(password)
+		return fmt.Errorf("incorrect password or account not found")
+	}
+	defer clearBytes(sk)
+
+	loginResp, err := client.makeRequest("POST", "/api/opaque/login/finalize", map[string]string{
+		"session_id": sessionID,
+		"username":   *usernameFlag,
+		"auth_u":     encodeBase64(authU),
+	}, "")
+	if err != nil {
+		clearBytes(password)
+		return fmt.Errorf("OPAQUE authentication finalization failed: %w", err)
+	}
+
+	// Handle TOTP
+	if loginResp.RequiresTOTP {
+		var userTotpCode string
+		if *totpCode != "" {
+			// Explicit code provided
+			userTotpCode = *totpCode
+		} else if *totpSecret != "" {
+			// Secret provided — generate code internally (waits for clean TOTP window)
+			code, err := generateTOTPCode(*totpSecret)
+			if err != nil {
+				clearBytes(password)
+				return fmt.Errorf("failed to generate TOTP code from secret: %w", err)
+			}
+			userTotpCode = code
+			logVerbose("Generated TOTP code from secret")
+		} else if *nonInteractive {
+			clearBytes(password)
+			return fmt.Errorf("non-interactive mode: --totp-code or --totp-secret required")
+		} else {
+			fmt.Print("Enter TOTP code: ")
+			reader := bufio.NewReader(os.Stdin)
+			totpInput, err := reader.ReadString('\n')
+			if err != nil {
+				clearBytes(password)
+				return fmt.Errorf("failed to read TOTP code: %w", err)
+			}
+			userTotpCode = strings.TrimSpace(totpInput)
+		}
+
+		totpResp, err := client.makeRequest("POST", "/api/totp/auth", map[string]interface{}{
+			"code":       userTotpCode,
+			"sessionKey": loginResp.SessionKey,
+			"isBackup":   false,
+		}, loginResp.TempToken)
+		if err != nil {
+			clearBytes(password)
+			return fmt.Errorf("TOTP authentication failed: %w", err)
+		}
+
+		loginResp.Token = totpResp.Token
+		loginResp.RefreshToken = totpResp.RefreshToken
+		loginResp.ExpiresAt = totpResp.ExpiresAt
+	}
+
+	// Derive the account key for file encryption using Argon2id.
+	// This is completely separate from OPAQUE — OPAQUE is only for authentication.
+	// The account key is derived from the user's password + username using the
+	// embedded Argon2id parameters, matching the TypeScript frontend exactly.
+	accountKey := crypto.DeriveAccountPasswordKey(password, *usernameFlag)
+	clearBytes(password)
+	defer clearBytes(accountKey)
+
+	session := &AuthSession{
+		Username:       *usernameFlag,
+		AccessToken:    loginResp.Token,
+		RefreshToken:   loginResp.RefreshToken,
+		ExpiresAt:      loginResp.ExpiresAt,
+		ServerURL:      config.ServerURL,
+		SessionCreated: time.Now(),
+	}
+
+	if *saveSession {
+		if err := saveAuthSession(session, config.TokenFile); err != nil {
+			logError("Warning: Failed to save session: %v", err)
+		}
+	}
+
+	// Clamp key TTL to valid range
+	keyTTLHours := *keyTTL
+	if keyTTLHours < MinKeyTTLHours {
+		keyTTLHours = MinKeyTTLHours
+	}
+	if keyTTLHours > MaxKeyTTLHours {
+		keyTTLHours = MaxKeyTTLHours
+	}
+
+	// Determine whether to cache account key in agent.
+	// --cache-key: always cache (for scripted/e2e use)
+	// --no-cache-key: never cache (for scripted/e2e use)
+	// Neither: prompt interactively (default N for security)
+	shouldCache := false
+	if *cacheKey && *noCacheKey {
+		return fmt.Errorf("cannot use both --cache-key and --no-cache-key")
+	} else if *cacheKey {
+		shouldCache = true
+	} else if *noCacheKey {
+		shouldCache = false
+	} else if *nonInteractive {
+		// Non-interactive mode without explicit flag: don't cache
+		shouldCache = false
+	} else {
+		// Interactive prompt
+		fmt.Print("Cache account key in agent for this session? (y/N): ")
+		reader := bufio.NewReader(os.Stdin)
+		answer, _ := reader.ReadString('\n')
+		answer = strings.TrimSpace(strings.ToLower(answer))
+		shouldCache = (answer == "y" || answer == "yes")
+	}
+
+	if shouldCache {
+		agentClient, err := NewAgentClient()
+		if err != nil {
+			logVerbose("Warning: Failed to create agent client: %v", err)
+		} else {
+			if err := agentClient.StoreAccountKey(accountKey, *usernameFlag, session.AccessToken, keyTTLHours); err != nil {
+				logVerbose("Warning: Failed to store account key in agent: %v", err)
+			} else {
+				fmt.Printf("Account key cached in agent (TTL: %d hours)\n", keyTTLHours)
+			}
+
+			// Populate digest cache from existing files
+			if err := populateDigestCache(client, session, accountKey, agentClient); err != nil {
+				logVerbose("Warning: Failed to populate digest cache: %v", err)
+			}
+		}
+	} else {
+		logVerbose("Account key not cached (user opted out)")
+	}
+
+	fmt.Printf("Login successful for user: %s\n", *usernameFlag)
+	fmt.Printf("Session expires: %s\n", session.ExpiresAt.Format("2006-01-02 15:04:05"))
+
+	return nil
+}
+
+// populateDigestCache fetches the file list and populates the agent's digest cache
+func populateDigestCache(client *HTTPClient, session *AuthSession, accountKey []byte, agentClient *AgentClient) error {
+	req, err := http.NewRequest("GET", client.baseURL+"/api/files?limit=1000&offset=0", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+session.AccessToken)
+
+	resp, err := client.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("server returned %d", resp.StatusCode)
+	}
+
+	var fileList ServerFileListResponse
+	if err := decodeJSONResponse(resp, &fileList); err != nil {
+		return err
+	}
+
+	cache := make(map[string]string, len(fileList.Files))
+	for _, f := range fileList.Files {
+		if f.EncryptedSHA256 == "" || f.SHA256Nonce == "" {
+			continue
+		}
+		// Owner endpoint: owner_username should match the authenticated
+		// user. Fall back to session.Username if the server response
+		// omits it. AAD reconstruction must match what the upload path
+		// used.
+		owner := f.OwnerUsername
+		if owner == "" {
+			owner = session.Username
+		}
+		sha256hex, err := decryptMetadataField(
+			f.EncryptedSHA256, f.SHA256Nonce, accountKey,
+			f.FileID, crypto.AADFieldSha256, owner,
+		)
+		if err != nil {
+			logVerbose("Warning: failed to decrypt sha256 for file %s: %v", f.FileID, err)
+			continue
+		}
+		cache[f.FileID] = sha256hex
+	}
+
+	if err := agentClient.StoreDigestCache(cache); err != nil {
+		return fmt.Errorf("failed to store digest cache: %w", err)
+	}
+
+	logVerbose("Digest cache populated with %d entries", len(cache))
+	return nil
+}
+
+func handleLogoutCommand(config *ClientConfig, args []string) error {
+	agentClient, err := NewAgentClient()
+	if err != nil {
+		logVerbose("Warning: Failed to create agent client: %v", err)
+	} else {
+		if err := agentClient.Clear(); err != nil {
+			logVerbose("Warning: Failed to clear agent: %v", err)
+		}
+	}
+
+	if err := os.Remove(config.TokenFile); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove session file: %w", err)
+		}
+	}
+
+	fmt.Println("Logged out successfully")
+	return nil
+}
+
+// ============================================================
+// AGENT COMMANDS
+// ============================================================
+
+func handleAgentCommand(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("subcommand required: start, stop, status")
+	}
+
+	switch args[0] {
+	case "start":
+		return handleAgentStart()
+	case "stop":
+		return handleAgentStop()
+	case "status":
+		return handleAgentStatus()
+	default:
+		return fmt.Errorf("unknown subcommand: %s", args[0])
+	}
+}
+
+func handleAgentStart() error {
+	client, err := NewAgentClient()
+	if err != nil {
+		return fmt.Errorf("failed to create agent client: %w", err)
+	}
+
+	if err := client.Ping(); err == nil {
+		fmt.Println("Agent is already running")
+		return nil
+	}
+
+	agent, err := NewAgent()
+	if err != nil {
+		return fmt.Errorf("failed to create agent: %w", err)
+	}
+
+	if err := agent.Start(); err != nil {
+		return fmt.Errorf("failed to start agent: %w", err)
+	}
+
+	globalAgent = agent
+	fmt.Printf("Agent started\nSocket: %s\n", agent.GetSocketPath())
+	fmt.Println("Agent is running. Press Ctrl+C to stop.")
+	select {}
+}
+
+func handleAgentStop() error {
+	client, err := NewAgentClient()
+	if err != nil {
+		return fmt.Errorf("failed to create agent client: %w", err)
+	}
+
+	// Check if agent is running
+	if err := client.Ping(); err != nil {
+		fmt.Println("Agent is not running")
+		return nil
+	}
+
+	// Send stop command via socket.
+	// handleStop in the daemon wipes all sensitive data, removes the socket,
+	// and calls os.Exit(0). The client may get a connection error if the
+	// daemon exits before the response is fully read — that is expected.
+	_ = client.Stop()
+
+	// Clean up socket file if the daemon's os.Exit didn't remove it
+	os.Remove(client.socketPath)
+
+	fmt.Println("Agent stopped")
+	return nil
+}
+
+func handleAgentStatus() error {
+	client, err := NewAgentClient()
+	if err != nil {
+		return fmt.Errorf("failed to create agent client: %w", err)
+	}
+
+	if err := client.Ping(); err != nil {
+		fmt.Println("Agent Status: NOT RUNNING")
+
+		// Socket file audit
+		if _, statErr := os.Stat(client.socketPath); os.IsNotExist(statErr) {
+			fmt.Printf("Socket: %s (not found)\n", client.socketPath)
+		} else {
+			fmt.Printf("Socket: %s (stale, attempting removal)\n", client.socketPath)
+			if rmErr := os.Remove(client.socketPath); rmErr != nil {
+				fmt.Printf("Socket: CRITICAL — failed to remove stale socket: %v\n", rmErr)
+				fmt.Println("  This may indicate a permissions issue or filesystem problem.")
+				fmt.Printf("  Manual action required: rm %s\n", client.socketPath)
+				fmt.Println("  Until removed, the agent cannot be restarted.")
+			} else {
+				fmt.Println("Socket: removed successfully")
+			}
+		}
+
+		// Daemon process audit — scan /proc for orphaned __agent-daemon processes
+		var orphanPIDs []string
+		entries, _ := os.ReadDir("/proc")
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			cmdlinePath := filepath.Join("/proc", entry.Name(), "cmdline")
+			data, readErr := os.ReadFile(cmdlinePath)
+			if readErr != nil {
+				continue
+			}
+			if strings.Contains(string(data), "__agent-daemon") {
+				orphanPIDs = append(orphanPIDs, entry.Name())
+			}
+		}
+		if len(orphanPIDs) == 0 {
+			fmt.Println("Process: no daemon process detected")
+		} else {
+			for _, pid := range orphanPIDs {
+				fmt.Printf("Process: CRITICAL — orphaned daemon process detected (PID %s)\n", pid)
+			}
+			fmt.Println("  The daemon process is alive but not responding on its socket.")
+			fmt.Println("  Key material may still be in process memory.")
+			fmt.Printf("  Manual action required: kill %s\n", strings.Join(orphanPIDs, " "))
+		}
+
+		return nil
+	}
+
+	fmt.Println("Agent Status: RUNNING")
+	fmt.Printf("Socket: %s\n", client.socketPath)
+
+	// Fetch and display full status metadata
+	status, err := client.Status()
+	if err != nil {
+		fmt.Printf("(Could not fetch detailed status: %v)\n", err)
+		return nil
+	}
+
+	fmt.Println()
+	fmt.Println("Account Key")
+	if stored, ok := status["key_stored"].(bool); ok && stored {
+		if v, ok := status["key_username"].(string); ok {
+			fmt.Printf("  Username:       %s\n", v)
+		}
+		if v, ok := status["key_stored_at"].(string); ok {
+			fmt.Printf("  Stored At:      %s\n", v)
+		}
+		if v, ok := status["key_expires_at"].(string); ok {
+			fmt.Printf("  Expires At:     %s\n", v)
+		}
+		if v, ok := status["key_time_remaining"].(string); ok {
+			fmt.Printf("  Time Remaining: %s\n", v)
+		}
+		if v, ok := status["key_ttl_hours"].(float64); ok {
+			fmt.Printf("  TTL Hours:      %.0f\n", v)
+		}
+		if v, ok := status["key_mlocked"].(bool); ok {
+			fmt.Printf("  Memory Locked:  %v\n", v)
+		}
+	} else {
+		fmt.Println("  (no key stored)")
+	}
+
+	if v, ok := status["access_count"].(float64); ok {
+		fmt.Printf("  Access Count:   %.0f\n", v)
+	}
+
+	// Fetch and display digest cache
+	digestCache, err := client.GetDigestCache()
+	if err != nil {
+		fmt.Printf("\nDigest Cache: (error: %v)\n", err)
+	} else {
+		fmt.Printf("\nDigest Cache (%d entries)\n", len(digestCache))
+		for fileID, sha256hex := range digestCache {
+			fmt.Printf("  %s -> %s\n", fileID, sha256hex)
+		}
+	}
+
+	return nil
+}
+
+// ============================================================
+// HELPER FUNCTIONS
+// ============================================================
+
+func printVersion() {
+	fmt.Printf("arkfile-client %s\n", config.Version)
+}
+
+func printUsage() {
+	fmt.Print(Usage)
+}
+
+func logVerbose(format string, args ...interface{}) {
+	if verbose {
+		fmt.Printf("[VERBOSE] "+format+"\n", args...)
+	}
+}
+
+func logError(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "[ERROR] "+format+"\n", args...)
+}
+
+func clearBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func getSessionFilePath() string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return ".arkfile-session.json"
+	}
+	return filepath.Join(homeDir, ".arkfile-session.json")
+}
+
+func saveAuthSession(session *AuthSession, filePath string) error {
+	data, err := json.MarshalIndent(session, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filePath, data, 0600)
+}
+
+func loadAuthSession(filePath string) (*AuthSession, error) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, err
+	}
+	var session AuthSession
+	if err := json.Unmarshal(data, &session); err != nil {
+		return nil, err
+	}
+	return &session, nil
+}
+
+// =====================================================================
+// JWT refresh + 401-refresh-retry helpers (used by long-running batch
+// operations like multi-file upload). See docs/wip/general-enhancements.md
+// items 10 and 11.
+// =====================================================================
+
+// jwtRefreshThreshold is how close to expiry the access token may be
+// before we proactively refresh it between files in a batch. Default JWT
+// lifetime is 30 minutes (utils.GetJWTTokenLifetime), so 5 minutes is a
+// safe buffer for any single in-flight chunk.
+const jwtRefreshThreshold = 5 * time.Minute
+
+// errAuthExpired is returned when refresh-on-401 fails. It is fatal for
+// a batch operation -- subsequent files cannot succeed until the user
+// logs in again. Recognized by isFatalUploadError.
+var errAuthExpired = errors.New("session expired (refresh failed)")
+
+// errTooManyInProgressUploads matches the server's stable error code
+// 'too_many_in_progress_uploads' (HTTP 429) introduced with the per-user
+// in-progress upload session cap. Fatal for the current batch loop.
+var errTooManyInProgressUploads = errors.New("too many uploads already in progress")
+
+// errQuotaExceeded indicates the user's storage limit would be exceeded.
+// Fatal for the batch -- every subsequent file would hit the same wall.
+var errQuotaExceeded = errors.New("storage limit would be exceeded")
+
+// errAccountDisabled indicates the account is not approved or has been
+// disabled. Fatal -- nothing in the batch will succeed.
+var errAccountDisabled = errors.New("account is not approved or has been disabled")
+
+// errFileIDConflictExhausted indicates the client minted 3 successive
+// UUIDv4 file_ids and each was rejected with HTTP 409 / file_id_conflict.
+// This is vanishingly improbable in practice
+// and indicates either a serious RNG fault on the client or a server
+// state-leak issue worth flagging. Fatal for this single file upload but
+// NOT for the batch -- the next file gets a fresh attempt.
+var errFileIDConflictExhausted = errors.New("file_id conflict retry budget exhausted (3 attempts)")
+
+// isFatalUploadError returns true for errors that should abort an entire
+// batch rather than be recorded against a single file. Mirrors the TS
+// classifier in client/static/js/src/files/upload.ts. This is the seed
+// of the standing pattern described in docs/wip/general-enhancements.md
+// item 11.
+func isFatalUploadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errAuthExpired) ||
+		errors.Is(err, errTooManyInProgressUploads) ||
+		errors.Is(err, errQuotaExceeded) ||
+		errors.Is(err, errAccountDisabled) {
+		return true
+	}
+	// Best-effort textual classification for upstream messages that did
+	// not bubble up via our typed sentinels.
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "too_many_in_progress_uploads") {
+		return true
+	}
+	if strings.Contains(msg, "storage limit") || strings.Contains(msg, "quota") {
+		// Specifically target server "Storage limit would be exceeded"
+		return true
+	}
+	if strings.Contains(msg, "pending approval") || strings.Contains(msg, "account disabled") {
+		return true
+	}
+	return false
+}
+
+// refreshSessionToken calls /api/refresh, mutates the passed *AuthSession
+// in place with the new tokens and expiry, and atomically rewrites the
+// on-disk session file (temp + rename, mode 0600) so a process crash or
+// SIGINT after rotation never leaves the on-disk state inconsistent with
+// in-memory state.
+//
+// Returns errAuthExpired when the refresh token itself is rejected.
+func refreshSessionToken(client *HTTPClient, session *AuthSession) error {
+	if session == nil {
+		return errAuthExpired
+	}
+	if session.RefreshToken == "" {
+		return errAuthExpired
+	}
+
+	// Empty token argument: the refresh endpoint authenticates via the
+	// refresh_token in the body, not the Authorization header.
+	resp, err := client.makeRequest("POST", "/api/refresh", map[string]string{
+		"refresh_token": session.RefreshToken,
+	}, "")
+	if err != nil {
+		// makeRequest returns an error for any 4xx/5xx; treat all of
+		// these as terminal for the refresh flow.
+		return fmt.Errorf("%w: %v", errAuthExpired, err)
+	}
+
+	newToken := resp.Token
+	newRefresh := resp.RefreshToken
+	newExpiry := resp.ExpiresAt
+	if newToken == "" {
+		// Defensive: server returned 200 but did not include a token.
+		return fmt.Errorf("%w: refresh response missing token", errAuthExpired)
+	}
+
+	// Mutate the in-memory session before persisting. If the persist
+	// step fails we still keep the in-memory session usable for the
+	// remainder of this process, but we surface the error.
+	session.AccessToken = newToken
+	if newRefresh != "" {
+		session.RefreshToken = newRefresh
+	}
+	if !newExpiry.IsZero() {
+		session.ExpiresAt = newExpiry
+	}
+
+	if err := atomicSaveAuthSession(session, getSessionFilePath()); err != nil {
+		// Log but do not fail the upload: the in-memory tokens are
+		// fresh and the next call will succeed. Persistence will
+		// retry on the next refresh.
+		logVerbose("Warning: failed to persist rotated session file: %v", err)
+	}
+	return nil
+}
+
+// atomicSaveAuthSession writes the session JSON to a sibling temp file
+// and renames it over the target path. Mode is 0600 on the final file.
+// rename(2) is atomic on POSIX filesystems within the same directory,
+// so a partial write or crash mid-write cannot corrupt the live file.
+func atomicSaveAuthSession(session *AuthSession, filePath string) error {
+	data, err := json.MarshalIndent(session, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(filePath)
+	tmp, err := os.CreateTemp(dir, ".arkfile-session.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	// On any failure beyond this point, remove the temp file.
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	if _, werr := tmp.Write(data); werr != nil {
+		_ = tmp.Close()
+		return werr
+	}
+	if cerr := tmp.Chmod(0600); cerr != nil {
+		_ = tmp.Close()
+		return cerr
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		return cerr
+	}
+	return os.Rename(tmpPath, filePath)
+}
+
+// ensureFreshSessionToken refreshes the session if its access token has
+// fewer than `threshold` remaining before expiry. Idempotent and cheap
+// when the token has plenty of time left.
+//
+// Threshold defaults to jwtRefreshThreshold (5 minutes) when zero is
+// passed, so callers can use ensureFreshSessionToken(client, session, 0).
+func ensureFreshSessionToken(client *HTTPClient, session *AuthSession, threshold time.Duration) error {
+	if session == nil {
+		return errAuthExpired
+	}
+	if threshold <= 0 {
+		threshold = jwtRefreshThreshold
+	}
+	// If we don't know when the token expires, refresh defensively.
+	if session.ExpiresAt.IsZero() {
+		return refreshSessionToken(client, session)
+	}
+	if time.Until(session.ExpiresAt) < threshold {
+		logVerbose("Access token within %s of expiry; refreshing preemptively.", threshold)
+		return refreshSessionToken(client, session)
+	}
+	return nil
+}
+
+// makeRequestWithSession is a session-aware wrapper around makeRequest
+// that performs at most one refresh-and-retry on HTTP 401 and translates
+// 429 too_many_in_progress_uploads into the typed errTooManyInProgressUploads
+// sentinel so batch loops can classify it as fatal.
+//
+// Existing call sites that don't need refresh-on-401 can keep using
+// makeRequest directly. Long-running paths (upload init/chunks/complete)
+// should prefer this wrapper.
+func (c *HTTPClient) makeRequestWithSession(method, endpoint string, payload interface{}, session *AuthSession, headers ...string) (*Response, error) {
+	if session == nil {
+		return nil, errAuthExpired
+	}
+
+	resp, err := c.makeRequest(method, endpoint, payload, session.AccessToken, headers...)
+	if err == nil {
+		return resp, nil
+	}
+
+	// Inspect the error for HTTP status. makeRequest returns errors of
+	// the form "HTTP %d: %s", and the response body is preserved on
+	// resp when err is non-nil.
+	errMsg := err.Error()
+	is401 := strings.Contains(errMsg, "HTTP 401")
+	is429 := strings.Contains(errMsg, "HTTP 429")
+	is403 := strings.Contains(errMsg, "HTTP 403")
+
+	// Classify 429 too_many_in_progress_uploads (stable server code).
+	if is429 && resp != nil && (resp.Error == "too_many_in_progress_uploads" ||
+		strings.Contains(strings.ToLower(resp.Message), "too_many_in_progress_uploads") ||
+		strings.Contains(strings.ToLower(errMsg), "too_many_in_progress_uploads")) {
+		return resp, fmt.Errorf("%w: %s", errTooManyInProgressUploads, resp.Message)
+	}
+
+	// Classify 403 quota / disabled.
+	if is403 && resp != nil {
+		lower := strings.ToLower(resp.Message + " " + errMsg)
+		if strings.Contains(lower, "storage limit") || strings.Contains(lower, "quota") {
+			return resp, fmt.Errorf("%w: %s", errQuotaExceeded, resp.Message)
+		}
+		if strings.Contains(lower, "pending approval") || strings.Contains(lower, "account disabled") {
+			return resp, fmt.Errorf("%w: %s", errAccountDisabled, resp.Message)
+		}
+	}
+
+	if !is401 {
+		return resp, err
+	}
+
+	// One refresh-and-retry attempt.
+	if rerr := refreshSessionToken(c, session); rerr != nil {
+		return resp, fmt.Errorf("%w: %v", errAuthExpired, rerr)
+	}
+	resp2, err2 := c.makeRequest(method, endpoint, payload, session.AccessToken, headers...)
+	if err2 == nil {
+		return resp2, nil
+	}
+	if strings.Contains(err2.Error(), "HTTP 401") {
+		return resp2, fmt.Errorf("%w: still unauthorized after refresh", errAuthExpired)
+	}
+	return resp2, err2
+}
+
+func loadConfigFile(config *ClientConfig, filePath string) error {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, config)
+}
+
+func formatFileSize(bytes int64) string {
+	const unit = 1024
+	if bytes < unit {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	div, exp := int64(unit), 0
+	for n := bytes / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	if exp >= len(units) {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	return fmt.Sprintf("%.1f %s", float64(bytes)/float64(div), units[exp])
+}
+
+// encodeBase64 encodes bytes to base64 string (used for API transmission)
+func encodeBase64(data []byte) string {
+	return base64.StdEncoding.EncodeToString(data)
+}
+
+// decodeBase64 decodes a base64 string to bytes
+func decodeBase64(s string) ([]byte, error) {
+	return base64.StdEncoding.DecodeString(s)
+}
+
+// readPassword reads a password securely from terminal (no echo) or stdin.
+// Includes a timeout to prevent indefinite hangs when stdin is a pipe that
+// gets exhausted, or when a user walks away from an interactive prompt.
+func readPassword(prompt string) ([]byte, error) {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat stdin: %w", err)
+	}
+
+	if (fi.Mode() & os.ModeCharDevice) != 0 {
+		// Interactive terminal mode with timeout
+		if prompt != "" {
+			fmt.Print(prompt)
+		}
+		type readResult struct {
+			data []byte
+			err  error
+		}
+		ch := make(chan readResult, 1)
+		go func() {
+			bytePassword, err := term.ReadPassword(int(syscall.Stdin))
+			ch <- readResult{bytePassword, err}
+		}()
+		select {
+		case result := <-ch:
+			if result.err != nil {
+				fmt.Println()
+				return nil, result.err
+			}
+			fmt.Println()
+			return result.data, nil
+		case <-time.After(PasswordTimeoutInteractive):
+			fmt.Println("\nPassword entry timed out")
+			return nil, fmt.Errorf("password entry timed out after %v", PasswordTimeoutInteractive)
+		}
+	}
+
+	// Not a terminal (pipe mode) with timeout
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		var passwordBytes []byte
+		buf := make([]byte, 1)
+		for {
+			n, err := os.Stdin.Read(buf)
+			if err != nil {
+				if err == io.EOF {
+					ch <- readResult{bytes.TrimRight(passwordBytes, "\r"), nil}
+					return
+				}
+				ch <- readResult{nil, fmt.Errorf("failed to read password: %w", err)}
+				return
+			}
+			if n > 0 {
+				if buf[0] == '\n' {
+					break
+				}
+				passwordBytes = append(passwordBytes, buf[0])
+			}
+		}
+		ch <- readResult{bytes.TrimRight(passwordBytes, "\r"), nil}
+	}()
+	select {
+	case result := <-ch:
+		return result.data, result.err
+	case <-time.After(PasswordTimeoutPipe):
+		return nil, fmt.Errorf("password entry timed out after %v (pipe mode)", PasswordTimeoutPipe)
+	}
+}
+
+// readPasswordWithStrengthCheck prompts for password, validates strength, loops until valid.
+// Limited to MaxPasswordAttempts to prevent infinite loops when stdin is piped.
+// Validation is deterministic: length >= minimum AND character classes >= required.
+func readPasswordWithStrengthCheck(prompt, context string) ([]byte, error) {
+	for attempt := 1; attempt <= MaxPasswordAttempts; attempt++ {
+		password, err := readPassword(prompt)
+		if err != nil {
+			return nil, err
+		}
+
+		var result *crypto.PasswordValidationResult
+		switch context {
+		case "account":
+			result = crypto.ValidateAccountPassword(string(password))
+		case "custom":
+			result = crypto.ValidateCustomPassword(string(password))
+		case "share":
+			result = crypto.ValidateSharePassword(string(password))
+		default:
+			result = crypto.ValidateAccountPassword(string(password))
+		}
+
+		// Display requirement checks
+		printReqCheck(result.Requirements.Length.Met, result.Requirements.Length.Message)
+		printReqCheck(result.Requirements.Uppercase.Met, result.Requirements.Uppercase.Message)
+		printReqCheck(result.Requirements.Lowercase.Met, result.Requirements.Lowercase.Message)
+		printReqCheck(result.Requirements.Number.Met, result.Requirements.Number.Message)
+		printReqCheck(result.Requirements.Special.Met, result.Requirements.Special.Message)
+
+		if result.MeetsRequirement {
+			return password, nil
+		}
+
+		// Show failure reasons
+		for _, reason := range result.Reasons {
+			fmt.Printf("  [i] %s\n", reason)
+		}
+
+		fmt.Println()
+		fmt.Printf("Password does not meet requirements. Please try again. (%d/%d attempts)\n", attempt, MaxPasswordAttempts)
+		clearBytes(password)
+	}
+	return nil, fmt.Errorf("maximum password attempts exceeded (%d)", MaxPasswordAttempts)
+}
+
+// printReqCheck prints a single requirement check line
+func printReqCheck(met bool, message string) {
+	if met {
+		fmt.Printf("  [OK] %s\n", message)
+	} else {
+		fmt.Printf("  [X] %s\n", message)
+	}
+}
+
+func ensureAgentRunning() error {
+	agentClient, err := NewAgentClient()
+	if err != nil {
+		return fmt.Errorf("failed to create agent client: %w", err)
+	}
+
+	if err := agentClient.Ping(); err == nil {
+		logVerbose("Agent is already running")
+		return nil
+	}
+
+	logVerbose("Starting agent daemon...")
+
+	// Fork a separate long-lived daemon process so the agent survives
+	// after the current CLI command exits.
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("failed to get executable path: %w", err)
+	}
+
+	cmd := exec.Command(exe, "__agent-daemon")
+	cmd.SysProcAttr = daemonSysProcAttr() // detach from parent session
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.Stdin = nil
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start agent daemon: %w", err)
+	}
+
+	// Wait for daemon to be ready (up to 1 second)
+	for i := 0; i < 20; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if err := agentClient.Ping(); err == nil {
+			logVerbose("Agent daemon started (PID: %d)", cmd.Process.Pid)
+			return nil
+		}
+	}
+
+	return fmt.Errorf("agent daemon started but not responding")
+}

@@ -1,0 +1,196 @@
+# .gitignore 
+
+# Compiled binaries
+arkfile
+arkfile-alpine
+/arkfile-client
+/arkfile-admin
+totp-generator
+bin/
+obj/
+*.out
+*.so
+*.o
+*.a
+go.sum
+vendor/*
+!vendor/stef/
+!vendor/stef/libopaque/
+!vendor/stef/liboprf/
+!vendor/jedisct1/
+!vendor/jedisct1/libsodium/
+
+# But ignore compiled artifacts in vendor libraries
+vendor/stef/libopaque/src/*.so
+vendor/stef/libopaque/src/*.o
+vendor/stef/libopaque/src/*.a
+vendor/stef/liboprf/src/*.so
+vendor/stef/liboprf/src/*.o
+vendor/stef/liboprf/src/*.a
+vendor/stef/liboprf/src/noise_xk/*.so
+vendor/stef/liboprf/src/noise_xk/*.o
+vendor/stef/liboprf/src/noise_xk/*.a
+
+# Vendored libsodium build outputs (Phase D, finding F-06).
+# Source files in the submodule are tracked by the submodule itself; we ignore
+# only its in-tree build artifacts so a fresh clone + submodule init is clean.
+vendor/jedisct1/libsodium/src/libsodium/.libs/
+vendor/jedisct1/libsodium/**/*.lo
+vendor/jedisct1/libsodium/**/Makefile
+vendor/jedisct1/libsodium/**/config.h
+vendor/jedisct1/libsodium/**/config.log
+vendor/jedisct1/libsodium/**/config.status
+vendor/jedisct1/libsodium/**/libtool
+vendor/jedisct1/libsodium/**/stamp-h1
+vendor/jedisct1/libsodium/autom4te.cache/
+*.tmp
+*.swp
+.vscode/
+.idea/
+*.bak
+*.old
+.env
+secrets.env
+build/
+arkfile.db
+arkfile-test.db
+
+# Test artifacts and generated files
+test/
+integration_tests/
+*.arkfile
+performance_*.txt
+performance_*.json
+benchmark_*.log
+benchmark_*.json
+benchmark_*.csv
+*_benchmark_results.*
+load_test_*
+stress_test_*
+
+# libopaque test artifacts
+auth/libopaque_test/test_basic
+auth/libopaque_test/test_full_protocol
+auth/libopaque_test/test_simple_opaque
+
+# Golden test vectors (format compatibility files)
+test/golden/
+*/golden/
+golden/
+
+# Temporary test files
+*_test_output.*
+*_benchmark.*
+*_performance.*
+
+# Log files (all types and locations)
+logging/logs/*.log
+logs/
+var/log/
+var/logs/
+**/logs/
+**/log/
+*.log
+*_*.log
+audit_*.log
+security_*.log
+access_*.log
+error_*.log
+debug_*.log
+trace_*.log
+app_*.log
+arkfile_*.log
+service_*.log
+
+# Test reports and coverage
+coverage.out
+coverage.html
+test_results/
+test_reports/
+junit.xml
+test-output/
+htmlcov/
+.coverage
+coverage/
+
+# Temporary and generated files
+tmp/
+temp/
+*.tmp
+*.temp
+*_temp.*
+*_tmp.*
+.cache/
+cache/
+
+# Test certificates and keys (not production ones)
+test_certs/
+test_keys/
+*.pem.test
+*.key.test
+*.crt.test
+cert_test_*
+key_test_*
+
+# Test databases and storage
+test.db
+*.test.db
+test_data/
+mock_data/
+fixtures/
+test_uploads/
+
+# Integration test artifacts
+integration_test_*
+e2e_test_*
+test_artifacts/
+test_downloads/
+
+# Monitoring and health check data
+health_check_*.json
+monitor_*.log
+metrics_*.json
+status_*.json
+
+# Build and deployment testing
+dist/
+build_test/
+deploy_test/
+package_test/
+release_test/
+
+# Node.js / Bun / TypeScript artifacts
+node_modules/
+client/static/js/node_modules/
+*.lockb
+bun.lockb
+package-lock.json
+yarn.lock
+client/static/js/dist/
+client/static/js/.buildcache
+dist/
+.tsbuildinfo
+
+# Service worker build output (built from src/sw-download.ts)
+client/static/js/sw-download.js
+client/static/js/sw-download.js.map
+
+# libopaque WASM/JS files (built from vendor submodule during deployment)
+client/static/js/libopaque.js
+client/static/js/libopaque.debug.js
+
+# Build cache files
+.vendor_cache
+
+# Playwright artifacts
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Runtime artifacts
+pid/
+*.pid
+*.lock
+core.*
+dump.*

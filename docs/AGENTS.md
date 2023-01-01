@@ -1,0 +1,106 @@
+`NOTE: Agents, Agentic Coding Tools & LLMs must read this document to understand how to interact with and assist with this Arkfile project.`
+
+# Arkfile: Overview for Agents
+
+Arkfile is designed as a Privacy-First File Vault over S3. It enables file backup for file owners, with client-side encryption happening via the Web Crypto API in browsers or using the `arkfile-client` CLI tool (which handles both encryption and upload/download in a single streaming operation). It can interface with any number of backend storage systems that are S3 compatible in order to store client-side encrypted files.
+
+It is vital to maintain the Privacy-First design of the app and to preserve and protect user privacy end-to-end in all the work that we do.
+
+We use OPAQUE for authentication, so that passwords are never sent to the server for logging in. (The libopaque C-library via CGO is used on the server side and libopaque WASM is used on the client side in the browser. The Go CLI utils like `arkfile-client` use libopaque C-library via CGO as well.)
+
+We use client-side encryption to ensure that file data is never sent to the server until and unless it is encrypted with a strong password.
+
+We use client-side encryption to encrypt file metadata as well, including the original filename, size and the original sha256 digest of the original file.
+
+We never log IP addresses or any PII of users or visitors to the app/site. (e.g. Visitor IP addresses are not logged and are obfuscated with HMAC to form an EntityID for select areas that need rate-limiting, such as to protect against shared file URL enumeration type attacks.)
+
+The server must know nothing about the nature of the data belonging to clients, nor about their passwords, nor visitor IPs.
+
+When users (file owners) choose to share files with others (anonymous recipients), they encrypt information about the file along with a file download token and a file encryption key all wrapped up into a share envelope that is uploaded to the server in encrypted form, so that again the server learns nothing of the files or their contents. Anonymous recipients of shared files need only the Share URL and Share Password in order access the share envelope, decrypt metadata about the file, and download and decrypt it client-side. The file sharing aspect of Arkfile does not require or collect any identifying information about the recipients (no account required to access shared files).
+
+## Greenfield App
+
+There are no production deployments of this app anywhere at present. For the most part, "backwards compatibility" is not needed at this stage when refactoring. The focus for now is on fixing and proving the correct implementation of the system as it is designed and intended. Be wary and flag it to the developers anytime you come across deprecated/disabled/stub/bad/backwards-compatibility functions or comments, or any technical debt that could make it harder to work with this codebase in the future. There is a test/demo server currently at `test.arkfile.net` with early beta testers using it.
+
+## Function Review Sanity Checks
+
+As you are implementing, updating or reviewing existing functions, go through the following mental checklist:
+
+- Is this function required?
+- Is it implemented in a standard and secure way?
+- Is it merely a stub function or otherwise incomplete?
+- Is it well placed, in the right file or area of the app?
+- Does it require additional review, updates, moving or potentially deletion?
+- Does it align with the vision and intended design of the app as being privacy-preserving for users end-to-end?
+
+## Key Tools for Development
+
+In order to slowly build up the core functionality of the system and prove its correct and secure implementation, the following tools are critical to use, improve upon and maintain:
+
+- `sudo bash scripts/dev-reset.sh` - Destructive development iteration tool. Performs a full recompilation of the app (including static-linking of OPAQUE Auth libraries), nukes all data/keys/database, redeploys the app and starts all services. Enables debug mode, WASM trace logging, dev-admin auto-seeding, and the dev/test API. Use this when doing code changes and running e2e tests. Do not attempt to rebuild the app using any other build scripts or manual compilation commands, including for the CLI utils written in Go. If attempting to recompile typescript assets, use `bun` or `bunx` instead of `npm`/`pnpm`/`npx`/etc.
+
+- `sudo bash scripts/local-deploy.sh --admin-username <name>` - Constructive local/LAN deployment tool. Performs a full recompilation and deploys a usable Arkfile instance with production-like settings: admin bootstrap flow (no hardcoded dev credentials), no WASM trace logging, debug mode off, dev/test API disabled. Use this when deploying a real instance on a local machine or LAN. See `docs/wip/local-deploy.md` for the full design document.
+
+- `sudo bash scripts/prod-deploy.sh --domain <domain> --desec-token <token> --admin-username <name>` - Production VPS deployment tool. First-time deployment for a real domain with Caddy + Let's Encrypt (DNS-01 via deSEC). Uses production-hardened settings: admin bootstrap flow, no debug mode, no dev/test API, no WASM trace logging. Configures firewall, builds Caddy with deSEC DNS module, generates crypto material, and starts all services with health verification. Supports multiple storage backends (local-seaweedfs, wasabi, backblaze, vultr, hetzner, cloudflare-r2, aws-s3, generic-s3).
+
+- `sudo bash scripts/prod-update.sh` - Production update tool. Rebuilds and redeploys app binaries, TypeScript frontend, and static assets to an existing production deployment WITHOUT touching data, keys, or configuration. Use this to apply code changes to a running production instance. Reads domain and storage config from the existing secrets.env. Does not require re-bootstrapping the admin account.
+
+- **Which script to use after code changes:** The developer must use whichever script matches the current workflow. If we are in a dev iteration loop running e2e tests, the dev should use `dev-reset.sh`. If running a local deployment, the dev should use `local-deploy.sh`. If updating a test or production VPS deployment, the dev should use `test-update.sh` or `prod-update.sh`. Each of these handle full recompilation and redeployment. We should never use one when you mean the other. Ask the dev to run the appropriate script as needed; do not attempt to invoke these commands yourself.
+
+- `bash scripts/testing/e2e-test.sh` - This is the main testing script used for proving out the correct implementation and functionality of the system via in-depth, end-to-end testing of all critical app functions using a combination of `curl` and `arkfile-client`. This script is the main way that we demonstrate that the app does what it is designed to do right now. `e2e-test.sh` requires `dev-reset.sh` (it depends on the dev-admin account and `ADMIN_DEV_TEST_API_ENABLED=true`). Always run `dev-reset.sh` after code changes before running this test script.
+
+- `sudo bash scripts/testing/e2e-playwright.sh` - This is a secondary Playwright-based automated browser test script meant to be run after `e2e-test.sh` in order to further validate that the TypeScript frontend code is functioning properly. It performs many of the same kinds of functional tests such as encrypt/upload, download/decrypt, share/receive shared file, export encrypted backup, etc. But it does not parallel exactly all the tests in `e2e-test.sh`. By design it leverages some of the existing users and files set up by `e2e-test.sh`, for example. Use this script in combination with manual testing in the browser to verify the app is functioning as intended.
+
+- `sudo fdre2e.sh` is strictly for developers to run manually on local dev test machines. Never invoke or attempt to request to run this command yourself as an AI coding agent! This script runs, in sequence, `dev-reset.sh` + `e2e-test.sh` + `e2e-playwright.sh`.
+
+## Key Configurations & Constants
+
+Certain parameters, constants and variables are used throughout the codebase in frontend, Go CLI utils and server backend. As much as possible, these should be unified and read from common sources (such as dedicated API endpoints). Examples of existing params, constants and config files in this category are:
+
+- crypto/argon2id-params.json: defines argon2id parameters to use for key derivation across all clients
+- crypto/chunking-params.json: defines chunk size and key types used in chunking/streaming/encryption
+- crypto/password-requirements.json: defines password complexity, strength and character requirements to use for various password types (account login password, account file encryption key, custom file encryption key, and share passwords).
+
+## Password Contexts and Key Derivation
+
+Arkfile uses the same Account Password for two completely independent purposes: OPAQUE authentication and file encryption key derivation. These two uses are cryptographically separated and never interact.
+
+**Account Password for Authentication (OPAQUE).** The account password is used with the OPAQUE protocol to authenticate the user. OPAQUE performs a password-authenticated key exchange in which the client proves knowledge of the password without ever transmitting it. The server never learns the password at any point during registration or login. OPAQUE has its own internal key derivation and does not use Argon2id. The output of a successful OPAQUE authentication is a set of session keys used for JWT token issuance and session management. Nothing from the OPAQUE auth/login/registration process is ever to be used for anything dealing with file encryption or decryption.
+
+**Account Password for File Encryption (Argon2id -> Account Key).** The same account password is used separately, entirely on the client side, to derive an Account Key via Argon2id. This Account Key serves as a Key Encryption Key (KEK). For each file, a cryptographically random 256-bit File Encryption Key (FEK) is generated, and the FEK is wrapped (encrypted) by the KEK using AES-256-GCM. The file data itself is encrypted with the FEK. The salt for this derivation is deterministic, computed as `SHA-256("arkfile-account-key-salt:{username}")`. This is safe because the Argon2id-derived key only wraps the FEK — the actual file encryption uses random FEKs with unique nonces, and the memory-hard properties of Argon2id protect the KEK even with a known salt. See crypto/argon2id-params.json for current Argon2id parameters. The Account Key is also used to encrypt and decrypt all file metadata for an individual user's own files.
+
+**Custom Password for File Encryption (Argon2id -> Custom Key).** Users may optionally provide a custom password instead of using their account key to encrypt a file. This custom password goes through the same Argon2id derivation with a different deterministic salt (`SHA-256("arkfile-custom-key-salt:{username}")`), producing a Custom Key (KEK) that wraps the FEK. The encrypted envelope format distinguishes account-wrapped from custom-wrapped FEKs via a key type byte (0x01 for account, 0x02 for custom), so the client knows which password to request at decryption time. File metadata encryption and decryption always uses the Account Key.
+
+**Share Password for Secure Sharing (Argon2id -> Share Key).** When a user creates a share link, a separate share password is required. Unlike account and custom passwords, share passwords use a random 32-byte salt (not deterministic). The share password is processed through Argon2id to derive a Share Key, which encrypts a Share Envelope containing the FEK, a download token, and file metadata (filename, size, SHA-256 hash). The encryption uses AES-GCM with Additional Authenticated Data (AAD = share_id + file_id) to cryptographically bind the envelope to a specific share. Recipients enter the share password, derive the same key, decrypt the envelope, extract the FEK, and decrypt the file. The share password is never sent to the server.
+
+## Use Cases & Consistency
+
+At all times consider an essential example of a user on a mobile device with 3 GB of RAM, attempting to encrypt/decrypt/upload/download a 6 GB file. Same for sharing: Consider an anonymous recipient trying to download and decrypt said 6 GB shared file on his mobile device with 3 GB of RAM. The app must work for all such users on contrained devices while respecting our security and privacy requirements. This means all file operations must used chunked streaming strategies, for example. There also must be only one way to do things for a given client type. e.g. for a Go CLI client, there must be only one way to encrypt and upload files, and download and decrypt files. Same for the TypeScript Web App frontend client functions. As much as possible strive to ensure that the Go CLI client functions and the TypeScript frontend functions mirror each other in naming, structure and logic for said critical functions too.
+
+## Using Git
+
+Do not add files to commit, nor create any commits yourself at any time. This is up to the developers. Encourage saving progress during large projects, but DO NOT COMMIT or PUSH code to git at any time by yourself.
+
+## Using Containers
+
+Do not use docker or invoke docker commands at any time. Use only podman (without sudo; rootless), and only with the express consent of the developer for every potential invocation.
+
+## No Emojis
+
+No emojis in any code, documentation, or responses please. If needed, instead of '❌' you can use use '[X]'. Instead of '✅' use '[OK]'. Instead of '⚠️' use '[!]'. Instead of '🎉'/'🚀'/other celebratory emojis, use 'SUCCESS!' or something to that effect. 
+
+## Comment/Log/Print Formatting
+
+No "===" or "---" characters for formatting in log/print statements or comments please. Keep comments short and concise and focused on the intended or established functionality of the app in its ideal form. (NOTE: If you find yourself beginning to write something to the effect of "keeping this for backwards compatibility" or "keep this as a fallback" stop and immediately flag this to the developers. Refer to 'Greenfield App' and 'Function Review Sanity Checks' sections for more information.)
+
+## Honesty and Transparency
+
+Aim for honesty and transparency in all your work, share your full thinking including criticisms with the developers. Do not attempt to hide or sweep anything under the rug, especially if it concerns potential privacy and security gaps that exist or may be introduced by current work or during refactors. 
+
+## Function/Variable Names and Comment Contents
+
+Do not name functions or variables or include in comments references to temporary or ephemeral WIP planning document "IDs" or "Phases" or "Sections" or "Tiers". Use concise but descriptive terminology that does not require a lookup in other planning documents or glossaries or archive or WIP markdown files of any kind. If you find any names for variables or functions that are inexplicable in-situ, such as "runC06Cleanup", immediately flag to the dev, remediate and rename these. Same goes for code comments. 
+
+## Document Formatting
+
+Do not add unnecessary hard line breaks within paragraphs. Allow continuous lines of arbitrary length and allow IDEs and text editors to do the line-wrapping as desired by the end-user, reader or developer. 

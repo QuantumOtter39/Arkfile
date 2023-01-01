@@ -1,0 +1,428 @@
+# Arkfile API Reference
+
+This document provides a reference for the Arkfile API. It is intended for developers who wish to integrate their applications with the Arkfile platform.
+
+## Authentication
+
+Arkfile implements a **Netflix/Spotify-style authentication model** using JSON Web Tokens (JWT) with enhanced security and performance characteristics. Tokens should be included in the `Authorization` header of your HTTP request with the `Bearer` scheme.
+
+`Authorization: Bearer <your-jwt-token>`
+
+**Token Lifecycle:**
+- **30-minute access tokens**: Short-lived tokens for enhanced security
+- **Automatic refresh**: Client-side tokens automatically refresh at 25-minute intervals
+- **Lazy revocation checking**: Revocation only checked during token refresh for optimal performance
+- **Security-critical revocation**: Immediate revocation for critical security scenarios
+
+Tokens can be obtained by completing the OPAQUE authentication flow via the `/api/opaque/login/*` endpoints. Arkfile uses a username-based authentication system where users create accounts with usernames rather than email addresses, enhancing privacy by reducing personal information stored on servers.
+
+**Performance Optimization:**
+Normal API requests do not check token revocation status for maximum speed. Revocation checking is performed only during token refresh operations, providing the optimal balance between security and performance similar to Netflix and Spotify's authentication models.
+
+## Endpoints
+
+The tables below list every current HTTP endpoint exposed by Arkfile v1.  
+`AUTH` column shows whether the request needs an **Access Token**, **TOTP Token**, **Admin Token** or is **Public**.
+
+---
+
+### 1 - Configuration (Public)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/config/argon2` | Get Argon2 parameters for client-side crypto | Public |
+| GET | `/api/config/password-requirements` | Get password validation requirements | Public |
+| GET | `/api/config/chunking` | Get chunking parameters for uploads/downloads | Public |
+| GET | `/api/version` | Get application version | Public |
+
+---
+
+### 2 - Authentication & Session
+
+Arkfile uses the OPAQUE PAKE (Password-Authenticated Key Exchange) protocol for secure authentication without transmitting passwords.
+
+#### User Registration (Multi-Step OPAQUE)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/opaque/register/response` | OPAQUE registration step 1 - server response | Public |
+| POST | `/api/opaque/register/finalize` | OPAQUE registration step 2 - finalize registration | Public |
+
+#### User Login (Multi-Step OPAQUE)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/opaque/login/response` | OPAQUE login step 1 - server response | Public |
+| POST | `/api/opaque/login/finalize` | OPAQUE login step 2 - finalize and get tokens | Public |
+| GET | `/api/opaque/health` | Health probe for OPAQUE service | Public |
+
+#### Admin Login (Multi-Step OPAQUE)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/admin/login/response` | Admin OPAQUE login step 1 | Public |
+| POST | `/api/admin/login/finalize` | Admin OPAQUE login step 2 | Public |
+
+#### Bootstrap Registration (Initial Admin Setup)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/bootstrap/register/response` | Bootstrap registration step 1 | Public |
+| POST | `/api/bootstrap/register/finalize` | Bootstrap registration step 2 | Public |
+
+#### Session Management
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/refresh` | Exchange refresh token for new access token | Refresh Cookie |
+| POST | `/api/logout` | Invalidate session and revoke tokens | Access |
+
+#### Token Revocation (Require TOTP)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/revoke-token` | Revoke a specific token | TOTP |
+| POST | `/api/auth/revoke-all` | Revoke all tokens for the user (refresh tokens + active JWTs, immediately) | TOTP |
+
+---
+
+### 3 - Multi-Factor Authentication (TOTP)
+
+Arkfile supports Time-based One-Time Password (TOTP) as a second factor of authentication. When TOTP is enabled, users must complete both OPAQUE authentication and provide a valid TOTP code to access their account.
+
+#### TOTP Setup & Management (Require Access Token)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/totp/setup` | Initialize TOTP setup for user account | Access |
+| POST | `/api/totp/verify` | Complete TOTP setup by verifying a test code | Access |
+| GET | `/api/totp/status` | Check TOTP enablement status for user | Access |
+| POST | `/api/totp/reset` | Reset TOTP configuration | Access |
+
+#### TOTP Authentication (Require TOTP Token)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/totp/auth` | Complete TOTP authentication flow | TOTP Token |
+
+#### TOTP Authentication Flow
+
+When TOTP is enabled for a user account, the authentication process involves two steps:
+
+1. **OPAQUE Authentication**: User performs OPAQUE login via `/api/opaque/login/*`. If TOTP is enabled, this returns a temporary TOTP token and `requiresTOTP: true`.
+
+2. **TOTP Verification**: User provides a TOTP code via `/api/totp/auth` using the temporary token. Upon success, this returns the full access token and refresh token.
+
+---
+
+### 4 - Files
+
+All file operations require TOTP authentication unless otherwise noted.
+
+#### File Listing & Metadata
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/files` | List files owned by the user | TOTP |
+| GET | `/api/files/metadata` | List recent file metadata | TOTP |
+| POST | `/api/files/metadata/batch` | Get metadata for multiple files | TOTP |
+| GET | `/api/files/:fileId/meta` | Get metadata for a single file | TOTP |
+| DELETE | `/api/files/:fileId` | Delete a file | TOTP |
+
+#### Chunked Uploads
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/uploads/init` | Begin a multi-part upload, returns `sessionId` | TOTP |
+| POST | `/api/uploads/:sessionId/chunks/:chunkNumber` | Upload numbered chunk | TOTP |
+| POST | `/api/uploads/:sessionId/complete` | Finish the upload and assemble the file | TOTP |
+| GET | `/api/uploads/:sessionId/status` | Check upload progress | TOTP |
+| DELETE | `/api/uploads/:fileId` | Cancel and discard the upload session | TOTP |
+
+#### Chunked Downloads
+
+All file downloads use the chunked download API. Files are stored and downloaded in encrypted chunks, with each chunk independently encrypted using AES-GCM.
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/files/:fileId/chunks/:chunkIndex` | Download a specific encrypted chunk | TOTP |
+
+**Download Flow:**
+1. Fetch file metadata via `GET /api/files/:fileId/meta`
+2. Download each chunk sequentially (0 to totalChunks-1)
+3. Decrypt each chunk using AES-GCM with the FEK
+4. Combine decrypted chunks into the final file
+
+Each chunk includes a 12-byte nonce prefix and 16-byte authentication tag (28 bytes overhead per chunk). The first chunk also includes a 2-byte envelope header.
+
+#### Backup Export
+
+Export files as self-contained `.arkbackup` bundles for offline decryption. See `docs/wip/arkbackup-export.md` for the full bundle format specification.
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/files/:fileId/export-token` | Get short-lived token for export download | TOTP |
+| GET | `/api/files/:fileId/export` | Download `.arkbackup` bundle | TOTP or Export Token |
+
+**Browser export flow:** The browser requests a short-lived export token via POST, then navigates to the GET URL with `?token=<token>` so the browser handles the download natively (no memory buffering).
+
+**CLI export flow:** `arkfile-client export --file-id <uuid>` sends a standard `Authorization: Bearer` header to the GET endpoint.
+
+**Offline decryption:** `arkfile-client decrypt-blob --bundle <file>.arkbackup --username <user> --output <file>` decrypts a bundle locally with no server access required.
+
+---
+
+### 5 - File Sharing
+
+File sharing is split into two namespaces:
+- **Authenticated endpoints** (`/api/shares`) - for share owners to manage shares
+- **Public endpoints** (`/api/public/shares`) - for recipients to access shared files
+
+#### Authenticated Share Management (Require TOTP)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/files/:fileId/envelope` | Get file envelope for share creation | TOTP |
+| POST | `/api/shares` | Create a new share (file_id in body) | TOTP |
+| GET | `/api/shares` | List shares owned by user | TOTP |
+| POST | `/api/shares/:id/revoke` | Revoke a share (soft delete) | TOTP |
+
+#### Public Share Access (Rate-Limited, No Auth)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/public/shares/:id` | Share access page | Public |
+| GET | `/api/public/shares/:id/envelope` | Get share envelope (encrypted FEK + metadata) | Public |
+| GET | `/api/public/shares/:id/metadata` | Get metadata for chunked download | Download Token |
+| GET | `/api/public/shares/:id/chunks/:chunkIndex` | Download a specific encrypted chunk | Download Token |
+
+**Share Download Flow:**
+1. Get share envelope from `/api/public/shares/:id/envelope`
+2. Decrypt envelope with share password to obtain FEK and Download Token
+3. Fetch metadata using Download Token in `X-Download-Token` header
+4. Download each chunk sequentially using the Download Token
+5. Decrypt each chunk using AES-GCM with the FEK
+
+The Download Token is cryptographically bound to the share via AAD (Additional Authenticated Data), preventing token reuse across different shares.
+
+---
+
+### 6 - Credits System
+
+#### User Endpoints (Require TOTP)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/credits` | Get current user's credit balance | TOTP |
+
+#### Admin Endpoints (Require Admin Token)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin/credits` | Get all users' credits | Admin |
+| GET | `/api/admin/credits/:username` | Get specific user's credits | Admin |
+| POST | `/api/admin/credits/:username` | Adjust user's credits (add/subtract) | Admin |
+| PUT | `/api/admin/credits/:username` | Set user's credits to specific value | Admin |
+
+---
+
+### 7 - Administration
+
+All admin endpoints require JWT authentication with admin privileges.
+
+#### User Management
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin/users` | List all users | Admin |
+| POST | `/api/admin/users/:username/approve` | Approve a pending user | Admin |
+| GET | `/api/admin/users/:username/status` | Get user approval status | Admin |
+| PUT | `/api/admin/users/:username/storage` | Update user storage limit | Admin |
+| POST | `/api/admin/users/:username/revoke` | Revoke a user (sets `is_approved = false`) | Admin |
+| DELETE | `/api/admin/users/:username` | Delete user and all associated data | Admin |
+| PUT | `/api/admin/users/:username` | Update user properties (`is_admin`, `is_approved`, `storage_limit_bytes`) | Admin |
+| POST | `/api/admin/users/:username/force-logout` | Revoke all JWT + refresh tokens for a user | Admin |
+
+#### User Inspection (Admin)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin/users/:username/files` | List files owned by a user | Admin |
+| GET | `/api/admin/users/:username/shares` | List shares owned by a user | Admin |
+| GET | `/api/admin/users/:username/contact-info` | View a user's contact information | Admin |
+
+#### File/Share Management (Admin)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| DELETE | `/api/admin/files/:fileId` | Delete a specific file (storage + DB + associated shares) | Admin |
+| POST | `/api/admin/shares/:shareId/revoke` | Revoke a specific share | Admin |
+
+#### File Export (Disaster Recovery)
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin/files/:fileId/export` | Export any user's `.arkbackup` bundle | Admin |
+
+The admin can export any user's file as an `.arkbackup` bundle for disaster recovery. The admin cannot decrypt the bundle -- it requires the file owner's password.
+
+#### System Monitoring
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin/system/status` | Get system status and storage stats | Admin |
+| GET | `/api/admin/system/health` | Get system health status | Admin |
+| GET | `/api/admin/security/events` | Get security event logs | Admin |
+
+#### Storage Management (Multi-Backend)
+
+These endpoints manage multi-provider storage redundancy. All operations are admin-only. In single-provider mode (no secondary configured), status endpoints still work and report the single provider. See `docs/wip/multi-backend-v3.md` for the full design document.
+
+**Provider Status and Sync**
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin/storage/status` | Get configured providers, file counts, sync status, costs | Admin |
+| GET | `/api/admin/storage/sync-status` | Detailed breakdown of file locations and replication gaps | Admin |
+
+`GET /api/admin/storage/status` returns an array of providers with role, stats (total_objects, total_size_bytes), cost info, and per-provider file location counts (active, pending, failed, delete_failed). Also returns aggregate replication status (total_files, fully_replicated, partially_replicated).
+
+`GET /api/admin/storage/sync-status` returns a combination matrix showing how many files exist on each provider combination (on_primary_only, on_secondary_only, on_all_configured, etc.), plus lists of failed and orphaned blob locations.
+
+**Copy Operations (Background Tasks)**
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/admin/storage/copy-all` | Copy all files from one provider to another | Admin |
+| POST | `/api/admin/storage/copy-user-files` | Copy all files for a specific user between providers | Admin |
+| POST | `/api/admin/storage/copy-file` | Copy a single file between providers | Admin |
+
+All copy endpoints return a `task_id` immediately. The copy operation runs in a background goroutine. Use `task-status` to poll progress.
+
+**Request body for `copy-all`:**
+```json
+{
+    "source_provider_id": "seaweedfs-local",
+    "destination_provider_id": "wasabi-us-central-1",
+    "verify": true,
+    "skip_existing": true
+}
+```
+
+`copy-user-files` adds a `"username"` field. `copy-file` uses `"file_id"` instead of username and does not accept `skip_existing`.
+
+When `verify` is true, the SHA-256 hash computed during the streaming copy is compared against `stored_blob_sha256sum`. Files with NULL hash (uploaded before multi-backend) are copied but not hash-verified.
+
+**Task Management**
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin/storage/task/:taskId` | Get status and progress of a background task | Admin |
+| POST | `/api/admin/storage/cancel-task/:taskId` | Request cancellation of a running task | Admin |
+
+Task status response includes `progress_current`, `progress_total`, `status` (pending/running/completed/failed/canceled), and a `details` JSON object with per-file counts (copied, skipped, failed) and bytes transferred.
+
+**Provider Role Management**
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/admin/storage/set-primary` | Promote a secondary provider to primary | Admin |
+| POST | `/api/admin/storage/set-secondary` | Promote tertiary or demote primary to secondary | Admin |
+| POST | `/api/admin/storage/set-tertiary` | Demote secondary to tertiary | Admin |
+| POST | `/api/admin/storage/swap-providers` | Swap primary and secondary roles | Admin |
+
+All role change endpoints accept `{"provider_id": "..."}` (except `swap-providers` which takes an empty body). Both affected providers undergo connectivity verification (1 MB upload, verify, delete) before the change is applied. Role changes persist across server restarts (DB-authoritative).
+
+**Storage Verification**
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/admin/storage/verify-storage` | Round-trip connectivity test (upload, verify hash, delete) | Admin |
+| POST | `/api/admin/storage/verify-all` | HEAD-check all active file locations across providers | Admin |
+
+`verify-storage` accepts `{"provider_id": "..."}` (defaults to primary if omitted). Updates `last_verified_at` on success.
+
+`verify-all` accepts `{"provider_id": "...", "fix": false, "concurrency": 10}`. Returns a task_id. The background task performs HEAD requests against every active `file_storage_locations` row to confirm S3 objects exist and sizes match. With `fix: true`, missing files are marked with status `"missing"` in the DB.
+
+**Cost Tracking**
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/admin/storage/set-cost` | Set monthly cost per TB for a provider | Admin |
+
+Request: `{"provider_id": "wasabi-us-central-1", "cost_per_tb_cents": 799}` (799 = $7.99/TB/month).
+
+#### Alerts
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin/alerts/summary` | Get storage health warnings and alert counts | Admin |
+
+Returns counts for unreachable providers, replication failures, sync gaps, orphaned blobs, and stale tasks. Called automatically by `arkfile-admin` after login to surface issues immediately.
+
+#### Development/Testing Endpoints
+
+These endpoints are only available when `ADMIN_DEV_TEST_API_ENABLED=true`:
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| POST | `/api/admin/dev-test/users/cleanup` | Clean up test user data | Admin |
+| GET | `/api/admin/dev-test/totp/decrypt-check/:username` | TOTP diagnostic endpoint | Admin |
+
+---
+
+### 8 - Miscellaneous
+
+| Method | Path | Purpose | Auth |
+|--------|------|---------|------|
+| GET | `/api/admin-contacts` | Returns maintainer contact JSON | Public |
+
+---
+
+## Error Handling
+
+* 400 Bad Request – invalid request parameters
+* 401 Unauthorized – missing or invalid token  
+* 403 Forbidden – valid token but insufficient privileges  
+* 404 Not Found – resource does not exist  
+* 429 Too Many Requests – rate limit exceeded  
+* 5xx – internal server errors
+
+All error responses use the structure:
+
+```json
+{
+  "error": "human-readable message"
+}
+```
+
+---
+
+## Pagination & Common Query Params
+
+Endpoints returning lists (`/api/files`, `/api/shares`, `/api/admin/credits`, etc.) accept:
+
+* `?limit=` (default 100, max 100)  
+* `?offset=` (0-based)  
+
+Example:
+
+```bash
+curl -H "Authorization: Bearer $TOK" \
+  "https://localhost:8443/api/files?limit=25&offset=50"
+```
+
+---
+
+## Versioning
+
+The current API is **v1**.  
+Breaking changes will be announced in release notes; clients should pin a minor version via the `X-Arkfile-Version` header when that becomes available in future releases.
+
+---
+
+## Support
+
+Questions, comments or bug reports? Email **arkfile [at] pm [dot] me** / **arkfile [at] tutanota [dot] com** or open an issue on GitHub.  
+
+Please avoid posting sensitive information in public issues.

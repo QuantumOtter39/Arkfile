@@ -1,0 +1,23 @@
+{
+  "version": "1.0",
+  "description": "Verified dependency checksums for Arkfile project",
+  "last_updated": "2026-04-07",
+  "dependencies": {
+    "seaweedfs": {
+      "4.18": {
+        "linux-amd64": {
+          "url": "https://github.com/seaweedfs/seaweedfs/releases/download/4.18/linux_amd64.tar.gz",
+          "sha256": "abe924a3b5a16af889675005b7ee3ffcc424bc78c7f0be1126a8c8681667c22c",
+          "verified_date": "2026-06-08",
+          "verification_method": "pinned_sha256",
+          "notes": "SeaweedFS pinned to official release SHA-256 for maximum supply-chain security"
+        }
+      }
+    }
+  },
+  "verification_notes": {
+    "seaweedfs": "SeaweedFS provides MD5 checksums for each GitHub release. The setup script verifies the checksum on every install.",
+    "rqlite": "rqlite is built from source (see scripts/setup/06-setup-rqlite-build.sh) and does not use pre-built binaries.",
+    "security_policy": "All hashes in this file have been manually verified. Do not trust this file if it has been modified outside of version control."
+  }
+}

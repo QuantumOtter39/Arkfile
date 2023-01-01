@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="x-tls-version" content="">  <!-- Will be populated by server middleware -->
+    <title>Arkfile - Private File Vault</title>
+    <link rel="icon" type="image/x-icon" href="/favicon.ico">
+    <link rel="stylesheet" href="/css/styles.css">
+    <link rel="stylesheet" href="/css/home.css">
+</head>
+<body>
+    <div class="home-container">
+        <!-- Hero Section -->
+        <section class="hero-section">
+            <h1 class="hero-title">Arkfile</h1>
+            <p class="hero-tagline">Private File Vault</p>
+            <div class="hero-buttons">
+                <button class="hero-btn primary" id="get-started-btn">Get Started</button>
+                <button class="hero-btn secondary" id="login-btn">Login</button>
+            </div>
+        </section>
+
+        <!-- Features Section -->
+        <section class="features-section">
+            <h2 class="section-title">Arkfile Vault Features</h2>
+            <div class="features-grid">
+                <div class="feature-card security-highlight">
+                    <h3 class="feature-title">Client-Side Encryption</h3>
+                    <p class="feature-description">
+                        All files and metadata are encrypted in your browser before upload. Your data is protected by AES-256 encryption, ensuring that even admins cannot access your files.
+                    </p>
+                </div>
+
+                <div class="feature-card security-highlight">
+                    <h3 class="feature-title">OPAQUE Authentication</h3>
+                    <p class="feature-description">
+                        Advanced password authentication using the OPAQUE protocol. Your password never leaves your device, providing perfect security even against server compromises.
+                    </p>
+                </div>
+
+                <div class="feature-card security-highlight">
+                    <h3 class="feature-title">Mandatory 2FA</h3>
+                    <p class="feature-description">
+                        Time-based One-Time Passwords (TOTP) are required for all accounts, with support for Google Authenticator, Ente Auth, Aegis, and other standard 2FA apps.
+                    </p>
+                </div>
+
+                <div class="feature-card">
+                    <h3 class="feature-title">Secure File Sharing</h3>
+                    <p class="feature-description">
+                        Share files with additional password protection and download limits. Recipients don't need an account - just the link and the share password.
+                    </p>
+                </div>
+
+                <div class="feature-card">
+                    <h3 class="feature-title">Flexible Storage</h3>
+                    <p class="feature-description">
+                        Built on SeaweedFS with support for S3-compatible storage providers including Amazon S3, Backblaze B2, Wasabi and Vultr Object Storage.
+                    </p>
+                </div>
+
+                <div class="feature-card">
+                    <h3 class="feature-title">Redundant Backups</h3>
+                    <p class="feature-description">
+                        Your encrypted files are safely stored with built-in redundancy and replication across multiple drives and storage servers.
+                    </p>
+                </div>
+            </div>
+        </section>
+
+        <!-- Footer Section -->
+        <footer class="footer-section">
+            <div class="github-link-container">
+                <p class="github-link">AGPLv3 Open Source: <a href="https://github.com/arkfile/Arkfile" target="_blank">View Code</a></p>
+            </div>
+            <div class="instance-info-container" style="text-align: center; margin-top: 8px;">
+                <code id="instance-info" style="font-size: 0.8em; color: var(--foam-2);"></code>
+            </div>
+        </footer>
+    </div>
+
+    <!-- Authentication Modal (hidden by default) -->
+    <div class="container hidden" id="app-container">
+        <header>
+            <h1>Arkfile - Private File Vault</h1>
+        </header>
+
+        <div class="auth-section" id="auth-section">
+            <div class="login-form" id="login-form">
+                <h2>Login</h2>
+                <input type="text" id="login-username" placeholder="Username" autocomplete="off">
+                <input type="password" id="login-password" placeholder="Password" autocomplete="off">
+                <button type="button" id="login-submit-btn">Login</button>
+                <p>Don't have an account? <a href="#" id="show-register-link">Register</a></p>
+                <p><a href="#" id="back-to-home-link">← Back to Home</a></p>
+            </div>
+
+            <div class="register-form hidden" id="register-form">
+                <h2>Register</h2>
+                <input type="text" id="register-username" placeholder="Username (10-50 chars: a-z A-Z 0-9 _ - . ,)" minlength="10" maxlength="50" pattern="[a-zA-Z0-9_\-.,]{10,50}" autocomplete="off">
+                <div class="password-section">
+                    <input type="password" id="register-password" placeholder="Password (min. 15 characters)" autocomplete="off">
+                    <div class="password-requirements">
+                        <div id="register-password-strength" class="strength-meter"></div>
+                        <ul class="requirements-list">
+                            <li>At least 15 characters</li>
+                            <li>At least 2 of the following character types:</li>
+                            <li>Uppercase letter (A-Z)</li>
+                            <li>Lowercase letter (a-z)</li>
+                            <li>Number (0-9)</li>
+                            <li>Special character: `~!@#$%^&amp;*()-_=+[]{}|;:,.&lt;&gt;? (space)</li>
+                        </ul>
+                    </div>
+                    <input type="password" id="register-password-confirm" placeholder="Confirm Password" autocomplete="off">
+                    <div class="password-confirmation">
+                        <div id="password-match-status" class="match-status"></div>
+                    </div>
+                </div>
+                <button type="button" id="register-submit-btn">Register</button>
+                <p>Already have an account? <a href="#" id="show-login-link">Login</a></p>
+                <p><a href="#" id="back-to-home-from-register-link">← Back to Home</a></p>
+            </div>
+
+            <!-- TOTP Setup Section -->
+            <div class="totp-setup-form hidden" id="totp-setup-form">
+                <h2>Setup Two-Factor Authentication</h2>
+                <div class="totp-info">
+                    <p><strong>Enhanced Security Required</strong></p>
+                    <p>Two-factor authentication (2FA) is required for all accounts. Please set up your authenticator app.</p>
+                </div>
+                
+                <div class="totp-step">
+                    <h3>Step 1: Install an Authenticator App</h3>
+                    <p>Download one of these apps if you don't have one:</p>
+                    <ul>
+                        <li>Google Authenticator</li>
+                        <li>Ente Auth</li>
+                        <li>Aegis Authenticator</li>
+                        <li>Bitwarden Authenticator</li>
+                    </ul>
+                </div>
+
+                <div class="totp-step">
+                    <h3>Step 2: Scan QR Code</h3>
+                    <button type="button" id="generate-totp-btn">Regenerate Code</button>
+                    <div id="qr-code-section" class="hidden">
+                        <div class="qr-code-container">
+                            <div id="qr-code-display"></div>
+                            <div class="manual-entry">
+                                <p><strong>Can't scan? Enter this code manually:</strong></p>
+                                <div class="manual-entry-row">
+                                    <code id="manual-entry-code"></code>
+                                    <button type="button" id="copy-totp-secret-btn" class="btn-copy-hash">copy</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="totp-step">
+                    <h3>Step 3: Enter Verification Code</h3>
+                    <input type="text" id="totp-verify-code" placeholder="000000" maxlength="6" class="totp-input">
+                    <div id="totp-setup-session-timer" style="display: none; text-align: center; margin-bottom: 0.75rem; font-size: 0.85rem; color: var(--phosphor);"></div>
+                    <button type="button" id="verify-totp-btn" disabled>Verify & Complete Registration</button>
+                    <div id="totp-verification-status"></div>
+                </div>
+
+                <div class="backup-codes-section hidden" id="backup-codes-section">
+                    <h3>Backup Codes</h3>
+                    <div class="backup-warning">
+                        <p><strong>Important:</strong> Save these backup codes in a secure location. You can use them to access your account if you lose your authenticator device.</p>
+                    </div>
+                    <div class="backup-codes-container">
+                        <ul id="backup-codes-list"></ul>
+                        <button type="button" id="download-backup-codes-btn" class="secondary-button">Download Backup Codes</button>
+                    </div>
+                </div>
+
+                <div class="totp-navigation">
+                    <button type="button" id="cancel-registration-btn" class="secondary-button">Cancel Registration</button>
+                </div>
+            </div>
+
+            <!-- Pending Approval Section -->
+            <div class="pending-approval-section hidden" id="pending-approval-section">
+                <h2>Account Pending Approval</h2>
+                <div class="pending-approval-content">
+                    <div class="pending-icon">[!]</div>
+                    <p class="pending-message">
+                        <strong>Your account has been created successfully.</strong>
+                    </p>
+                    <p class="pending-details">
+                        Your account is pending administrator approval. You will be able to access your files once an administrator has approved your account.
+                    </p>
+                    <p class="pending-info">
+                        Please check back later or contact your administrator if you need immediate access.
+                        <span id="pending-admin-contact-display"></span>
+                    </p>
+                </div>
+
+                <!-- Optional contact info for pending users -->
+                <div class="pending-contact-info-section">
+                    <h3>Optionally provide contact information</h3>
+                    <p class="contact-info-notice">
+                        Contact details you provide here are optional. If set, they are encrypted at rest and readable only by the instance admin, for account-related communication. You can update or delete them at any time after logging in.
+                    </p>
+                    <div class="setting-item">
+                        <label for="pending-ci-display-name"><strong>Display Name</strong> (required if submitting)</label>
+                        <input type="text" id="pending-ci-display-name" maxlength="100" placeholder="How you'd like to be addressed">
+                    </div>
+                    <div class="setting-item">
+                        <label><strong>Contact Methods</strong></label>
+                        <div id="pending-ci-methods-list"></div>
+                        <button type="button" id="pending-ci-add-method-btn" class="secondary-button">+ Add Contact Method</button>
+                    </div>
+                    <div class="setting-item">
+                        <label for="pending-ci-notes"><strong>Notes for Admin</strong></label>
+                        <textarea id="pending-ci-notes" maxlength="2000" rows="3" placeholder="Anything you'd like the admin to know"></textarea>
+                    </div>
+                    <div class="setting-item" style="display: flex; gap: 10px;">
+                        <button type="button" id="pending-ci-save-btn" class="btn-primary">Save Contact Info</button>
+                        <button type="button" id="pending-ci-delete-btn" class="danger-button">Delete Contact Info</button>
+                    </div>
+                    <div id="pending-ci-status"></div>
+                </div>
+
+                <div class="pending-actions">
+                    <button type="button" id="pending-logout-btn" class="secondary-button">Logout</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="file-section hidden" id="file-section">
+            <!-- User navigation bar -->
+            <div class="user-nav">
+                <div class="user-controls">
+                    <a href="#" id="billing-toggle" class="nav-link">Billing</a>
+                    <a href="#" id="security-settings-toggle" class="nav-link">Security Settings</a>
+                    <a href="#" id="contact-info-toggle" class="nav-link">Contact Info</a>
+                    <a href="#" id="logout-link" class="nav-link logout-link">Logout</a>
+                </div>
+
+                <!-- Billing panel (hidden by default).
+                     Content is rendered into #billing-panel-content by ui/billing.ts
+                     when the user opens the panel. -->
+                <div id="billing-panel" class="security-panel hidden">
+                    <h3>Billing</h3>
+                    <div id="billing-panel-content"></div>
+                </div>
+
+                <!-- Security settings panel (hidden by default) -->
+                <div id="security-settings" class="security-panel hidden">
+                    <h3>Security Settings</h3>
+                    <div class="setting-item">
+                        <p><strong>Lock Encryption Key:</strong> Clear your cached encryption key. You'll need to re-enter your password for the next file operation.</p>
+                        <button type="button" id="lock-key-btn" class="secondary-button">Lock Key</button>
+                    </div>
+                    <div class="setting-item">
+                        <p><strong>Session Security:</strong> For maximum security, you can revoke access from all devices. This will sign you out everywhere.</p>
+                        <button type="button" id="revoke-sessions-btn" class="danger-button">Revoke All Sessions</button>
+                    </div>
+                </div>
+
+                <!-- Contact info panel (hidden by default) -->
+                <div id="contact-info-panel" class="security-panel hidden">
+                    <h3>Contact Information</h3>
+                    <p class="contact-info-notice">Contact details you provide here are encrypted at rest and readable only by the instance admin. Used solely for account-related communications.</p>
+
+                    <div class="setting-item">
+                        <label for="contact-display-name"><strong>Display Name</strong> (what should we call you?)</label>
+                        <input type="text" id="contact-display-name" maxlength="100" placeholder="Your name">
+                    </div>
+
+                    <div class="setting-item">
+                        <label><strong>Contact Methods</strong></label>
+                        <div id="contact-methods-list"></div>
+                        <button type="button" id="add-contact-method-btn" class="secondary-button">+ Add Contact Method</button>
+                    </div>
+
+                    <div class="setting-item">
+                        <label for="contact-notes"><strong>Notes for Admin</strong></label>
+                        <textarea id="contact-notes" maxlength="2000" rows="3" placeholder="Notification preferences, best times to reach you, etc."></textarea>
+                    </div>
+
+                    <div class="setting-item" style="display: flex; gap: 10px;">
+                        <button type="button" id="save-contact-info-btn" class="btn-primary">Save</button>
+                        <button type="button" id="delete-contact-info-btn" class="danger-button">Delete</button>
+                    </div>
+                    <div id="contact-info-status"></div>
+                </div>
+            </div>
+            
+            <div class="upload-section">
+                <h2>Upload File</h2>
+                <label for="fileInput" class="file-input-label" id="fileInputLabel">
+                    Choose File(s)
+                    <span class="file-input-name" id="fileInputName"></span>
+                </label>
+                <input type="file" id="fileInput" multiple>
+                
+                <div class="password-options">
+                    <h3>Encryption Password</h3>
+                    
+                    <div class="option">
+                        <input type="radio" name="passwordType" id="useAccountPassword" value="account" checked>
+                        <label for="useAccountPassword">Use my account password (default)</label>
+                    </div>
+                    
+                    <div class="option">
+                        <input type="radio" name="passwordType" id="useCustomPassword" value="custom">
+                        <label for="useCustomPassword">Use a custom password for this file</label>
+                    </div>
+                </div>
+                
+                <div id="customPasswordSection" class="hidden">
+                    <input type="password" id="filePassword" placeholder="Custom File Password (min. 15 characters)">
+                    <div class="password-requirements">
+                        <div id="password-strength" class="strength-meter"></div>
+                        <ul class="requirements-list">
+                            <li>At least 15 characters</li>
+                            <li>At least 2 of the following character types:</li>
+                            <li>Uppercase letter (A-Z)</li>
+                            <li>Lowercase letter (a-z)</li>
+                            <li>Number (0-9)</li>
+                            <li>Special character: `~!@#$%^&amp;*()-_=+[]{}|;:,.&lt;&gt;? (space)</li>
+                        </ul>
+                    </div>
+                </div>
+                
+                <input type="text" id="passwordHint" placeholder="Password Hint (optional)">
+                <button type="button" id="upload-file-btn">Upload</button>
+            </div>
+
+            <div id="storageInfo" class="storage-info-section"></div>
+
+            <div class="files-list">
+                <h2>Your Files</h2>
+                <div id="filesList"></div>
+            </div>
+
+            <!-- Share List Section -->
+            <div class="share-list-section">
+                <div class="share-list-header">
+                    <h2 class="share-list-title">Your Shares</h2>
+                    <button type="button" id="refresh-shares-btn" class="share-list-refresh">Refresh</button>
+                </div>
+                <div id="sharesList" class="share-list-container">
+                    <div class="share-list-loading">Loading shares...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/js/libopaque.js"></script>
+    <script src="/js/dist/app.js"></script>
+</body>
+</html>

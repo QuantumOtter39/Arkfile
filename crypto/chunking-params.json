@@ -1,0 +1,14 @@
+{
+  "plaintextChunkSizeBytes": 16777216,
+  "envelope": {
+    "keyTypes": {
+      "account": 1,
+      "custom": 2
+    }
+  },
+  "aesGcm": {
+    "nonceSizeBytes": 12,
+    "tagSizeBytes": 16,
+    "keySizeBytes": 32
+  }
+}

@@ -1,0 +1,35 @@
+[Unit]
+Description=rqlite distributed database
+Documentation=https://github.com/rqlite/rqlite
+After=network.target
+
+[Service]
+Type=simple
+User=arkfile
+LimitCORE=0
+Group=arkfile
+EnvironmentFile=/opt/arkfile/etc/secrets.env
+WorkingDirectory=/opt/arkfile/var/lib/database
+ExecStart=/usr/local/bin/rqlited \
+    -http-addr 127.0.0.1:4001 \
+    -raft-addr 127.0.0.1:4002 \
+    -node-id arkfile \
+    -bootstrap-expect 1 \
+    -auth /opt/arkfile/etc/rqlite-auth.json \
+    data
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+# Security
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target
